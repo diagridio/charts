@@ -1,0 +1,82 @@
+# The chart gives the agent internal_dapr.operator.image, the image the agent
+# itself runs from, so root Dapr's dapr-operator Deployment runs the Catalyst
+# operator (CAP-2985). See templates/agent/configmap.yaml.
+suite: Test The Agent Dapr Operator Image Resolution
+templates:
+  - agent/configmap.yaml
+  - agent/deployment.yaml
+tests:
+  - it: should give the agent its own consolidated image for the operator
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      agent.image.tag: "9.9.9"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:9.9.9\n"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: catalyst_operator
+
+  - it: should name the same image the agent's own container runs
+    template: agent/deployment.yaml
+    set:
+      join_token: "test-token"
+      agent.image.tag: "9.9.9"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:9.9.9
+
+  - it: should carry the registry mirror and the digest pin
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      global.image.registry: mirror.example.com
+      global.consolidated_image.digest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image: mirror.example.com/catalyst-all@sha256:d{64}\n"
+
+  - it: should give no image, so the fork's operator runs, when catalyst_operator is false
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.operator.catalyst_operator: false
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image:"
+
+  - it: should give no image without the consolidated image
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      global.consolidated_image.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image:"
+
+  - it: should keep an image set by hand
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.operator.image: example.com/my-operator:1.0.0
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image: example.com/my-operator:1.0.0\n"
+
+  - it: should drop an image set by hand when catalyst_operator is false
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.operator.catalyst_operator: false
+      agent.config.internal_dapr.operator.image: example.com/my-operator:1.0.0
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: my-operator

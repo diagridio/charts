@@ -1,0 +1,54 @@
+suite: Control plane dial addresses
+# A control plane served on one hostname H passes catalyst-cloud.H and
+# sentry.H through by TLS server name and publishes no DNS record for them.
+# global.control_plane_dial_address and global.sentry.remote_dial_address tell
+# every component that dials the control plane to open the connection at H.
+# Unset, the rendered config is what it was before the values existed.
+templates:
+  - agent/configmap.yaml
+  - management/configmap.yaml
+  - gateway/gateway-controlplane-configmap.yaml
+
+tests:
+  # An assert with no template runs against every template above.
+  - it: renders no dial address when none is set
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "dial_address"
+
+  - it: hands both dial addresses to the agent, management and the gateway
+    set:
+      join_token: "test-token"
+      global.control_plane_url: "catalyst-cloud.diagrid.example.com:443"
+      global.control_plane_dial_address: "diagrid.example.com:443"
+      global.sentry.remote_endpoint: "sentry.diagrid.example.com:443"
+      global.sentry.remote_dial_address: "diagrid.example.com:443"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^control_plane_dial_address: diagrid.example.com:443$"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  remote_dial_address: diagrid.example.com:443$"
+
+  # A data plane in the cluster of a control plane served on one hostname: the
+  # agent dials the Service name directly, and only external App IDs' sidecars
+  # go through H.
+  - it: hands the agent the external dial address apart from its own
+    set:
+      join_token: "test-token"
+      global.control_plane_url: "catalyst-cloudgrid-cloudruntime-dataplane-api.controlplane.svc.cluster.local:80"
+      global.external_control_plane_url: "catalyst-cloud.diagrid.example.com:443"
+      global.external_control_plane_dial_address: "diagrid.example.com:443"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^external_control_plane_dial_address: diagrid.example.com:443$"
+        template: agent/configmap.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^control_plane_dial_address:"
+        template: agent/configmap.yaml

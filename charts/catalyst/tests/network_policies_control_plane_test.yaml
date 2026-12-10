@@ -1,0 +1,116 @@
+suite: system-namespace egress to the control plane
+templates:
+  - network-policies.yaml
+tests:
+  # By DNS name the control plane is "the internet", which leaves out private
+  # addresses, so a control plane in this cluster is unreachable unless its
+  # namespace is named.
+  - it: reaches the control plane over the internet only by default
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 0.0.0.0/0
+                    except:
+                      - 10.0.0.0/8
+                      - 172.16.0.0/12
+                      - 192.168.0.0/16
+                      - 169.254.0.0/16
+        documentSelector:
+          path: metadata.name
+          value: allow-egress-internet
+
+  - it: lets the release namespace reach a control plane in this cluster
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+      networkPolicies.controlPlane.namespace: controlplane
+    asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: controlplane
+        documentSelector:
+          path: metadata.name
+          value: allow-egress-internet
+
+  # Sentry fetches the control plane's trust anchors when it starts. Before
+  # this policy the Dapr namespace had no egress beyond DNS, the API server and
+  # project namespaces, so it could not start with policies on.
+  - it: lets Sentry in the Dapr namespace reach the control plane over the internet
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: allow-egress-sentry-control-plane
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: dapr-sentry
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 0.0.0.0/0
+                    except:
+                      - 10.0.0.0/8
+                      - 172.16.0.0/12
+                      - 192.168.0.0/16
+                      - 169.254.0.0/16
+
+  - it: lets Sentry in the Dapr namespace reach a control plane in this cluster
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+      networkPolicies.controlPlane.namespace: controlplane
+    documentSelector:
+      path: metadata.name
+      value: allow-egress-sentry-control-plane
+    asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: controlplane
+
+  # With Dapr in the release namespace, allow-egress-internet there already
+  # covers Sentry.
+  - it: adds no Sentry policy when Dapr shares the release namespace
+    release:
+      namespace: catalyst
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+      global.namespaces.dapr: catalyst
+    asserts:
+      - containsDocument:
+          kind: NetworkPolicy
+          apiVersion: networking.k8s.io/v1
+          name: allow-egress-sentry-control-plane
+          namespace: catalyst
+        not: true
+
+  - it: renders no policies with network policies off
+    set:
+      join_token: "test-token"
+      networkPolicies.controlPlane.namespace: controlplane
+    asserts:
+      - hasDocuments:
+          count: 0

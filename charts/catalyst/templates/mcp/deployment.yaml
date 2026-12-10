@@ -1,6 +1,7 @@
 {{- if .Values.mcp.enabled }}
 {{- include "mcp.validateValues" . -}}
 {{- $gomemlimit := include "catalyst.GetGoLangGOMEMLIMITFromResourceLimits" (dict "limits" .Values.mcp.resources.limits "golimit" .Values.mcp.goSoftLimit) }}
+{{- $obo := ne (include "mcp.edgeAuthOBO" .) "" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,6 +41,44 @@ spec:
       {{- with .Values.global.image.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $obo }}
+      {{- $w := .Values.global.waitForDaprConfig }}
+      initContainers:
+        {{- /* --edge-auth-obo reads the region identity and the audience check
+               from region-details, which the agent writes when the region
+               joins and again on every boot. Environment values are fixed when
+               a container starts, so wait for them here, where no probe
+               restarts the pod, instead of letting catalyst-mcp exit and
+               crash-loop until then. host-id stands for the identity: the
+               agent writes it with every other key; catalyst-mcp still refuses
+               a record missing one. The audience check is waited for too,
+               because an upgrade that first turns it on finds region-details
+               already there without it. The schema refuses --edge-auth-obo
+               without the check, so neither wait can outlast the agent's boot.
+               The image is wait-for-dapr-config's: it has a shell, and
+               catalyst-mcp's distroless image does not. */}}
+        - name: wait-for-region-details
+          image: {{ include "catalyst.image" (dict "image" $w.image "consolidated" nil "global" .Values.global.image "context" .) }}
+          imagePullPolicy: {{ $w.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              dir=/var/run/diagrid.io/region-details
+              echo "waiting for the agent to record host-id and mcp-audience-check-enabled=true in the region-details ConfigMap"
+              until [ -s "${dir}/host-id" ] && [ "$(cat "${dir}/mcp-audience-check-enabled" 2>/dev/null)" = "true" ]; do
+                sleep 5
+              done
+              echo "region-details ready, starting catalyst-mcp"
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $w.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: region-details
+              mountPath: /var/run/diagrid.io/region-details
+              readOnly: true
       {{- end }}
       containers:
         - name: {{ include "mcp.name" . }}
@@ -95,8 +134,10 @@ spec:
             {{- end }}
             {{- with include "catalyst.trustedCA.env" . }}{{- . | nindent 12 }}{{- end }}
             {{- /* The region identity the agent recorded at join. Optional so the
-                   pod still starts before the region has joined; --edge-auth-obo
-                   then refuses at startup naming the key that is missing. */}}
+                   pod still starts before the region has joined. With
+                   --edge-auth-obo, wait-for-region-details holds this container
+                   back until it is recorded, and catalyst-mcp refuses a record
+                   missing a key, naming it. */}}
             - name: DIAGRID_REGION_HOST_ID
               valueFrom:
                 configMapKeyRef:
@@ -127,26 +168,27 @@ spec:
                   name: region-details
                   key: oidc-issuer
                   optional: true
-            {{- /* The prefix of the region's project namespaces: a delegated
-                   credential's audience must name a namespace under it. The one
-                   the agent recorded at install, never the values: the agent
-                   refuses a changed prefix, and the region's projects stay
-                   under the recorded one. Absent in a record from an agent that
-                   predates the prefix, which means "prj-". */}}
-            - name: DIAGRID_PROJECT_NAMESPACE_PREFIX
+            {{- /* The region's Dapr namespace: a delegated credential's audience
+                   may not name it, nor NAMESPACE above, the agent's. The one the
+                   agent recorded, never the values: the agent refuses to start
+                   with another. Absent in a record from an agent that predates
+                   it, which means root-dapr-system. */}}
+            - name: DIAGRID_REGION_DAPR_NAMESPACE
               valueFrom:
                 configMapKeyRef:
                   name: region-details
-                  key: project-namespace-prefix
+                  key: dapr-namespace
                   optional: true
-            {{- /* Set once the control plane accepts that prefix. Both are read
-                   at start, so --edge-auth-obo refuses to start, and restarts,
-                   until it is set. */}}
-            - name: DIAGRID_PROJECT_NAMESPACE_PREFIX_PINNED
+            {{- /* Whether the agent turned on the dp Sentry's delegation-grant
+                   audience check. --edge-auth-obo refuses to start unless it is
+                   true, so wait-for-region-details waits for the agent to record
+                   it. Absent in a record from an agent that predates it, which
+                   reads as off. */}}
+            - name: DIAGRID_REGION_MCP_AUDIENCE_CHECK_ENABLED
               valueFrom:
                 configMapKeyRef:
                   name: region-details
-                  key: project-namespace-prefix-pinned
+                  key: mcp-audience-check-enabled
                   optional: true
             {{- with .Values.mcp.extraEnvs }}
             {{- toYaml . | nindent 12 }}
@@ -169,9 +211,18 @@ spec:
           volumeMounts:
             {{- . | nindent 12 }}
           {{- end }}
-      {{- with include "catalyst.trustedCA.volume" . }}
+      {{- $trustedCAVolume := include "catalyst.trustedCA.volume" . }}
+      {{- if or $trustedCAVolume $obo }}
       volumes:
-        {{- . | nindent 8 }}
+        {{- with $trustedCAVolume }}{{- . | nindent 8 }}{{- end }}
+        {{- if $obo }}
+        {{- /* Optional, so the pod is created before the region has joined;
+               the kubelet fills it in once the agent writes the ConfigMap. */}}
+        - name: region-details
+          configMap:
+            name: region-details
+            optional: true
+        {{- end }}
       {{- end }}
       nodeSelector:
         {{- include "catalyst.nodeSelector" (dict "shared" .Values.shared.scheduling "component" .Values.mcp) | nindent 8 }}

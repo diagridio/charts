@@ -102,3 +102,65 @@ tests:
           path: data["config.yaml"]
           pattern: "sk-test-key"
         template: agent/configmap.yaml
+
+  # A region on its own model deployment (Azure OpenAI or Microsoft Foundry): the
+  # settings travel to the agent beside the key's name, which reports them to the
+  # control plane.
+  - it: passes the model settings to the agent next to the key
+    set:
+      join_token: "test-token"
+      agent.reagent.llm.existingSecret.name: "customer-model-key"
+      agent.reagent.llm.apiType: "azure"
+      agent.reagent.llm.endpoint: "https://acme.openai.azure.com/"
+      agent.reagent.llm.apiVersion: "2025-04-01-preview"
+      agent.reagent.llm.model: "acme-gpt"
+      agent.reagent.llm.useResponsesAPI: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "api_type: azure"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "endpoint: https://acme.openai.azure.com/"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "api_version: \"?2025-04-01-preview\"?"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "model: acme-gpt"
+        template: agent/configmap.yaml
+      # An explicit false is a choice, and must reach the agent.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "use_responses_api: false"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "secret_name: customer-model-key"
+        template: agent/configmap.yaml
+
+  # Unset settings keep the control plane's, so none is written: a region that
+  # only supplies a key renders exactly what it did before the settings existed.
+  - it: writes no model settings when none is set
+    set:
+      join_token: "test-token"
+      agent.reagent.llm.existingSecret.name: "customer-model-key"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "api_type|api_version|use_responses_api|model: "
+        template: agent/configmap.yaml
+
+  # Settings say which deployment the key is for, so without a key they configure
+  # nothing. Dropping them silently would leave the operator believing they took.
+  - it: refuses model settings without a key
+    set:
+      join_token: "test-token"
+      agent.reagent.llm.apiType: "azure"
+    asserts:
+      - failedTemplate:
+          errorPattern: "no key is set"
+        template: agent/configmap.yaml

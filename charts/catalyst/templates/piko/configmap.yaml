@@ -12,6 +12,10 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
   server.yaml: |
+    proxy:
+      timeout: {{ .Values.piko.server.proxyTimeout }}
+      http:
+        write_timeout: {{ .Values.piko.server.httpWriteTimeout }}
     cluster:
       node_id_prefix: ${POD_NAME}-
       join:

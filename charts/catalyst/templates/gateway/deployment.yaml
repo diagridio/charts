@@ -97,6 +97,12 @@ spec:
             - name: https
               containerPort: 8443
               protocol: TCP
+            {{- if .Values.gateway.clusterLocal.enabled }}
+            {{- include "gateway.clusterLocalCheck" . }}
+            - name: cluster-local
+              containerPort: {{ .Values.gateway.clusterLocal.port }}
+              protocol: TCP
+            {{- end }}
             {{- if and .Values.gateway.envoy.admin.enabled .Values.gateway.envoy.health.enabled }}
             - name: health
               containerPort: {{ .Values.gateway.envoy.health.port }}
@@ -162,6 +168,7 @@ spec:
       {{- end }}
       {{- include "catalyst.topologySpread" (dict "replicas" (include "gateway.envoy.replicas" .) "selectorLabels" (include "gateway.envoy.selectorLabels" .) "availability" .Values.shared.availability) | nindent 6 }}
 ---
+{{- $gomemlimit := include "catalyst.GetGoLangGOMEMLIMITFromResourceLimits" (dict "limits" .Values.gateway.controlplane.resources.limits "golimit" .Values.gateway.controlplane.goSoftLimit) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -245,6 +252,10 @@ spec:
                   fieldPath: metadata.name
             - name: CONFIG_FILE_DIR
               value: /etc/gateway-controlplane
+            {{- if (and $gomemlimit (ne $gomemlimit "0")) }}
+            - name: GOMEMLIMIT
+              value: {{ $gomemlimit }}
+            {{- end }}
             - name: LEADER_ELECTION_ENABLED
               value: {{ .Values.gateway.ha.enabled | quote }}
             - name: GATEWAY_TLS_ENABLED
@@ -257,6 +268,10 @@ spec:
               value: {{ .Values.gateway.allowLocalDevOrigin | default false | quote }}
             - name: GATEWAY_PLAINTEXT_REDIRECT_ENABLED
               value: {{ .Values.gateway.plaintextRedirect | default false | quote }}
+          {{- if .Values.gateway.clusterLocal.enabled }}
+            - name: GATEWAY_CLUSTER_LOCAL_PORT
+              value: {{ .Values.gateway.clusterLocal.port | quote }}
+          {{- end }}
           {{- with .Values.gateway.mcpPublicDomain }}
             - name: CATALYST_MCP_PUBLIC_DOMAIN
               value: {{ . | quote }}
@@ -272,6 +287,9 @@ spec:
               value: "/var/run/secrets/diagrid.io/trust/ca.crt"
             - name: XDS_SERVER_CA_CERT
               value: "/var/run/secrets/diagrid.io/trust/ca.crt"
+          {{- end }}
+          {{- with include "catalyst.secretsPostgresqlRoleConnectionEnv" . }}
+          {{- . | nindent 12 }}
           {{- end }}
           {{- if and (eq .Values.global.secrets.provider "postgresql") .Values.global.secrets.postgresql.existingSecret }}
           {{- $pgSecret := .Values.global.secrets.postgresql.existingSecret }}

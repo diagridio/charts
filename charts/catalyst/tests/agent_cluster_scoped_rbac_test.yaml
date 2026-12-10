@@ -3,10 +3,11 @@ templates:
   - agent/rbac.yaml
 
 tests:
-  # The agent creates the Dapr CRDs and server-side applies drift (get, create,
-  # patch). update and delete on every CRD in the cluster would let a
-  # compromised agent rewrite or remove any operator's API types.
-  - it: grants only get, create and patch on CRDs
+  # This chart creates what the region's Dapr and the OTel metrics collector
+  # need cluster-wide, so nothing the agent installs renders a ClusterRole or a
+  # ClusterRoleBinding. Holding writes on them would let a compromised agent
+  # grant itself, or anyone, any permission in the cluster.
+  - it: grants nothing on ClusterRoles or ClusterRoleBindings
     documentIndex: 0
     set:
       join_token: "test-token"
@@ -16,51 +17,37 @@ tests:
       - contains:
           path: rules
           content:
-            apiGroups: ["apiextensions.k8s.io"]
-            resources: ["customresourcedefinitions"]
-            verbs: ["get", "create", "patch"]
+            apiGroups: ["rbac.authorization.k8s.io"]
+            resources: ["roles", "rolebindings"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
       - notContains:
-          path: rules[?(@.apiGroups[0] == 'apiextensions.k8s.io')].verbs
-          content: update
+          path: rules[?(@.apiGroups[0] == 'rbac.authorization.k8s.io')].resources
+          content: clusterroles
       - notContains:
-          path: rules[?(@.apiGroups[0] == 'apiextensions.k8s.io')].verbs
-          content: delete
+          path: rules[?(@.apiGroups[0] == 'rbac.authorization.k8s.io')].resources
+          content: clusterrolebindings
       - notContains:
-          path: rules[?(@.apiGroups[0] == 'apiextensions.k8s.io')].verbs
-          content: list
+          path: rules[?(@.apiGroups[0] == 'rbac.authorization.k8s.io')].verbs
+          content: escalate
       - notContains:
-          path: rules[?(@.apiGroups[0] == 'apiextensions.k8s.io')].verbs
-          content: watch
+          path: rules[?(@.apiGroups[0] == 'rbac.authorization.k8s.io')].verbs
+          content: bind
 
-  # The sidecar injector is disabled in every Dapr install the agent makes, so
-  # it needs only the one named webhook the dapr-injector ClusterRole refers to.
-  # An unnamed grant would let it register an admission webhook that sees every
-  # pod or object created in the cluster.
-  - it: limits webhook configurations to the named Dapr injector webhook
+  # This chart creates the Dapr CRDs and the agent installs Dapr without
+  # them. Any write on CRDs would let a compromised agent rewrite or remove any
+  # operator's API types in the cluster.
+  - it: grants nothing on CRDs
     documentIndex: 0
     set:
       join_token: "test-token"
     asserts:
-      - contains:
-          path: rules
-          content:
-            apiGroups: ["admissionregistration.k8s.io"]
-            resources: ["mutatingwebhookconfigurations"]
-            resourceNames: ["dapr-sidecar-injector"]
-            verbs: ["get", "patch", "delete"]
       - notContains:
-          path: rules[?(@.apiGroups[0] == 'admissionregistration.k8s.io')].verbs
-          content: create
-      - notContains:
-          path: rules[?(@.apiGroups[0] == 'admissionregistration.k8s.io')].verbs
-          content: update
-      - notContains:
-          path: rules[?(@.apiGroups[0] == 'admissionregistration.k8s.io')].resources
-          content: validatingwebhookconfigurations
+          path: rules[*].apiGroups
+          content: apiextensions.k8s.io
 
-  # The agent warns at boot when a LimitRange caps the CPU of the agent or
-  # root Dapr. It only reads LimitRanges, never writes them.
-  - it: grants read-only access to LimitRanges
+  # Only the operator Role of a project with its own Dapr (sharedDapr false)
+  # lists these, and the agent no longer installs one.
+  - it: grants no pod deletes and no finalizer updates
     documentIndex: 0
     set:
       join_token: "test-token"
@@ -69,5 +56,75 @@ tests:
           path: rules
           content:
             apiGroups: [""]
-            resources: ["limitranges"]
-            verbs: ["get", "list"]
+            resources: ["pods"]
+            verbs: ["get", "list", "watch"]
+      - notContains:
+          path: rules[*].resources
+          content: deployments/finalizers
+      - notContains:
+          path: rules[*].resources
+          content: statefulsets/finalizers
+      - notContains:
+          path: rules[*].resources
+          content: services/finalizers
+
+  # Only the Dapr Sentry validates tokens, and this chart grants it that.
+  - it: grants no TokenReviews
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - notContains:
+          path: rules[*].apiGroups
+          content: authentication.k8s.io
+
+  # The agent installs Dapr with the sidecar injector disabled, and no chart it
+  # installs renders a webhook configuration. A grant on them would let it
+  # register an admission webhook that sees every object created in the
+  # cluster.
+  - it: grants nothing on webhook configurations
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - notContains:
+          path: rules[*].apiGroups
+          content: admissionregistration.k8s.io
+
+  # The agent only reads PVCs at boot: the shared PostgreSQL data volume (get)
+  # and diagrid-kafka broker 0's volume (get by name). Every
+  # project runs in a namespace on the region's shared Dapr, so nothing tears
+  # down a per-project Dapr or vcluster volume, and delete on every PVC in the
+  # cluster would let a compromised agent destroy any workload's data.
+  - it: grants only get on PVCs
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["persistentvolumeclaims"]
+            verbs: ["get"]
+      - notContains:
+          path: rules[?(@.resources[0] == 'persistentvolumeclaims')].verbs
+          content: delete
+      - notContains:
+          path: rules[?(@.resources[0] == 'persistentvolumeclaims')].verbs
+          content: deletecollection
+
+  # The agent writes a dapr.diagrid.io copy of every Dapr resource it writes to
+  # dapr.io, whatever prefer_diagrid_api_group says (CAP-3060), so it needs the
+  # same rule in both groups.
+  - it: grants the same Dapr rule in dapr.io and dapr.diagrid.io
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["dapr.io", "dapr.diagrid.io"]
+            resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

@@ -1,0 +1,186 @@
+{{- /*
+Takes over the Dapr CRDs that carry no owner: the ones a region's agent created
+before this chart owned them (catalyst.daprCRDs, state "unowned"). Helm refuses
+to adopt an object without its ownership metadata, and it checks that before a
+pre-upgrade hook runs, so crds.yaml leaves these out of this release and this
+hook, before anything else in the install or upgrade:
+
+  - applies this chart's version of each one, so a Dapr version this upgrade
+    brings has its schemas in place before the new agent installs it. It
+    applies as the field manager the agent applied them with (cra-agent), so a
+    field the new version drops is removed, as the agent's own apply would
+    have.
+  - stamps this release's ownership metadata on it, so the next install or
+    upgrade renders it in crds.yaml and Helm adopts it from then on.
+
+Rendered only when an install or upgrade finds such a CRD; `helm template` and
+Argo CD cannot look, render every CRD in crds.yaml, and never run it. Its RBAC
+reaches only the CRDs it adopts, and is deleted with the Job once it succeeds.
+*/}}
+{{- if .Values.dapr.crds.enabled }}
+{{- $adopt := list }}
+{{- range (include "catalyst.daprCRDs" . | fromJsonArray) }}
+{{- if eq .state "unowned" }}
+{{- $adopt = append $adopt . }}
+{{- end }}
+{{- end }}
+{{- if $adopt }}
+{{- $name := printf "%s-dapr-crds-adoption" .Release.Name }}
+{{- $clusterName := printf "catalyst-dapr-crds-adoption-%s" .Release.Namespace }}
+{{- $image := .Values.dapr.crds.adoption.image }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  # A server-side apply of an object that exists is a patch, so neither the
+  # apply nor the get kubectl may issue beforehand needs more than these names.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames:
+      {{- range $adopt }}
+      - {{ .name }}
+      {{- end }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $clusterName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+data:
+  {{- range $adopt }}
+  {{ .name }}.yaml: |
+    {{- include "catalyst.daprCRD" (dict "crd" . "adopt" true "context" $) | nindent 4 }}
+  {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "common.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: dapr-crds-adoption
+    spec:
+      serviceAccountName: {{ $name }}
+      restartPolicy: Never
+      {{- /* shared.scheduling, as every Catalyst pod: on a cluster whose nodes
+             are all tainted, a pod without it stays Pending until the Job's
+             deadline and the upgrade fails. */}}
+      {{- with include "catalyst.nodeSelector" (dict "shared" .Values.shared.scheduling) | fromYaml }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with include "catalyst.affinity" (dict "shared" .Values.shared.scheduling) | fromYaml }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with include "catalyst.tolerations" (dict "shared" .Values.shared.scheduling) | fromYamlArray }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: adopt
+          image: {{ include "catalyst.image" (dict "image" $image "consolidated" nil "global" .Values.global.image "context" .) }}
+          imagePullPolicy: {{ include "catalyst.imagePullPolicy" (dict "image" $image "consolidated" nil "global" .Values.global.image) }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              kubectl apply --server-side --force-conflicts --field-manager=cra-agent -f /crds/
+          env:
+            # kubectl writes its discovery cache under $HOME.
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: crds
+              mountPath: /crds
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: crds
+          configMap:
+            name: {{ $name }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

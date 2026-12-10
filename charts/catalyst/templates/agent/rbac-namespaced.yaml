@@ -1,0 +1,100 @@
+{{- /*
+The agent's grants that only ever apply in a fixed namespace, as a Role and a
+RoleBinding per namespace instead of rules in its ClusterRole (agent/rbac.yaml).
+
+Only fixed namespaces belong here: ones the chart knows at install time and
+that exist by then. A grant the agent needs in a namespace it creates at runtime
+(a project namespace) cannot be a Role this chart renders, and stays in the
+ClusterRole. The Dapr namespace exists by install time because
+dapr-namespace.yaml pre-creates it.
+
+Each grant is a named rule below. $grants maps a namespace to the rules granted
+in it, so namespaces that coincide (global.namespaces.dapr set to the release
+namespace, or a release installed into default) get one Role holding both
+sets, never two Roles with the same name.
+*/}}
+{{- define "agent.rbac.rule.limitranges" }}
+# At boot the agent reads the LimitRanges in its own namespace and the Dapr
+# namespace to warn when one caps the CPU of the agent or root Dapr
+# (internal/boot/cpulimit.go).
+- apiGroups: [""]
+  resources: ["limitranges"]
+  verbs: ["get", "list"]
+{{- end }}
+{{- define "agent.rbac.rule.batch" }}
+# CronJob/Job of the jwt-key-rotation chart, which the agent installs into the
+# Dapr namespace (internal/boot/jwt.go). No other chart the agent installs
+# renders a Job or a CronJob.
+- apiGroups: ["batch"]
+  resources: ["cronjobs", "jobs"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+{{- end }}
+{{- define "agent.rbac.rule.kubernetes-endpointslice" }}
+# The EndpointSlice of the `kubernetes` Service, read to pin each project's
+# NetworkPolicy egress to the API server's real addresses
+# (namespace handler, GetEndpointSlice("default", "kubernetes")).
+- apiGroups: ["discovery.k8s.io"]
+  resources: ["endpointslices"]
+  resourceNames: ["kubernetes"]
+  verbs: ["get"]
+{{- end }}
+{{- define "agent.rbac.rule.argocd-applications" }}
+# Argo CD Applications, read-only (internal/deliveryobservation). The agent
+# reports what the region's Argo CD says it delivered (RFC 0033 §12.1) on its
+# outbound status channel, because the control plane cannot dial into a BYOC or
+# private dedicated region to read it itself. The collector lists in the argocd
+# namespace only; get and watch complete the standard read-only set and expose
+# nothing a list does not already. Nothing in the agent writes an Application.
+- apiGroups: ["argoproj.io"]
+  resources: ["applications"]
+  verbs: ["get", "list", "watch"]
+{{- end }}
+{{- $sa := include "agent.serviceAccountName" . }}
+{{- $daprNs := include "catalyst.daprNamespace" . }}
+{{- $grants := dict }}
+{{- $_ := set $grants .Release.Namespace (list "limitranges") }}
+{{- $_ := set $grants $daprNs (concat (get $grants $daprNs | default list) (list "limitranges" "batch") | uniq) }}
+{{- $_ := set $grants "default" (append (get $grants "default" | default list) "kubernetes-endpointslice") }}
+{{- /* The collector runs only in a dedicated region (agent.config.host
+       .dedicated_region), which Diagrid delivers through the region's own
+       Argo CD in the argocd namespace, so that namespace exists. Anywhere
+       else the namespace may not, and the collector does not run. */}}
+{{- if dig "host" "dedicated_region" false .Values.agent.config }}
+{{- $_ := set $grants "argocd" (append (get $grants "argocd" | default list) "argocd-applications") }}
+{{- end }}
+{{- /* Outside the release namespace the objects carry the release namespace
+       too, so two regions installed in one cluster (each in its own release
+       namespace, with the same ServiceAccount name) do not both claim
+       default/<sa>. Past 63 characters the tail becomes a hash of the release
+       namespace, so truncating cannot make two installs' names equal again. */}}
+{{- $foreignName := printf "%s-%s" $sa .Release.Namespace }}
+{{- if gt (len $foreignName) 63 }}
+{{- $foreignName = printf "%s-%s" ($sa | trunc 52 | trimSuffix "-") (sha256sum .Release.Namespace | trunc 10) }}
+{{- end }}
+{{- range $ns := keys $grants | sortAlpha }}
+{{- $name := ternary $sa $foreignName (eq $ns $.Release.Namespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+rules:
+{{- range get $grants $ns }}
+{{- include (printf "agent.rbac.rule.%s" .) $ }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $sa }}
+  namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+{{- end }}

@@ -120,3 +120,28 @@ tests:
           path: data["config.yaml"]
           pattern: "rotation_image_registry"
         template: agent/configmap.yaml
+
+  # The agent installs the Kafka it creates from apache/kafka under this
+  # registry, so an air-gapped install pulls it from the mirror.
+  - it: should set the kafka image registry when the agent creates Kafka
+    set:
+      join_token: "test-token"
+      global.image.registry: "my-registry.io"
+      global.kafka.create: true
+      global.kafka.disabled: false
+      global.kafka.selfhosted.replica_count: 1
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "selfhosted_kafka:\\n\\s+image_registry: my-registry\\.io\\n\\s+replica_count: 1"
+        template: agent/configmap.yaml
+
+  - it: should leave selfhosted_kafka unset when Kafka is not created
+    set:
+      join_token: "test-token"
+      global.image.registry: "my-registry.io"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "selfhosted_kafka"
+        template: agent/configmap.yaml

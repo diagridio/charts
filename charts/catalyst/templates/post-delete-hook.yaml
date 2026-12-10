@@ -2,6 +2,26 @@
 {{- $daprNamespace := include "catalyst.daprNamespace" . }}
 {{- /* Only the default Dapr namespace is the agent's to delete: a namespace chosen at install may have existed before it, or hold the release or a data backend. */}}
 {{- $keepDaprNamespace := ne $daprNamespace "root-dapr-system" }}
+{{- /* The Dapr ClusterRoles and bindings this chart keeps past a rollback
+       (dapr/rbac.yaml), which Helm therefore leaves behind on uninstall too.
+       operator-project has no ClusterRoleBinding: the agent binds it in each
+       project namespace, and those RoleBindings go with the namespaces. */}}
+{{- $daprClusterRoles := list }}
+{{- range (list "operator" "scheduler" "sentry" "operator-project") }}
+{{- $daprClusterRoles = append $daprClusterRoles (include "catalyst.daprClusterRoleName" (dict "service" . "context" $)) }}
+{{- end }}
+{{- /* The operator's Role and binding in the Dapr namespace, kept the same way. */}}
+{{- $daprOperatorConfig := include "catalyst.daprClusterRoleName" (dict "service" "operator-config" "context" .) }}
+{{- /* The Dapr CRDs this chart may own (dapr/crds.yaml, dapr/crds-adoption.yaml):
+       every one but those dapr.crds.exclude leaves to another owner. */}}
+{{- $daprCRDs := list }}
+{{- if .Values.dapr.crds.enabled }}
+{{- range (include "catalyst.daprCRDs" . | fromJsonArray) }}
+{{- if ne .state "excluded" }}
+{{- $daprCRDs = append $daprCRDs .name }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -36,7 +56,7 @@ rules:
     resources: ["secrets", "services", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
     verbs: ["get", "list", "delete", "update"]
   - apiGroups: ["apps"]
-    resources: ["deployments", "statefulsets", "replicasets", "daemonsets"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "list", "delete"]
   - apiGroups: ["batch"]
     resources: ["jobs", "cronjobs"]
@@ -44,18 +64,23 @@ rules:
   - apiGroups: ["policy"]
     resources: ["poddisruptionbudgets"]
     verbs: ["get", "list", "delete"]
-  - apiGroups: ["apiextensions.k8s.io"]
-    resources: ["customresourcedefinitions"]
-    verbs: ["get", "list", "delete"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings", "roles", "rolebindings"]
-    verbs: ["get", "list", "delete"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
     verbs: ["get", "list", "delete"]
   - apiGroups: ["dapr.io"]
     resources: ["*"]
     verbs: ["get", "list", "delete"]
+  {{- with $daprCRDs }}
+  # Never delete: deleting a CRD deletes every resource of its kind. Only read
+  # this chart's own Dapr CRDs and remove its ownership metadata from them.
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames:
+      {{- range . }}
+      - {{ . }}
+      {{- end }}
+    verbs: ["get", "patch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -103,6 +128,21 @@ spec:
     spec:
       serviceAccountName: {{ .Release.Name }}-cleanup
       restartPolicy: OnFailure
+      {{- /* shared.scheduling, as every Catalyst pod: on a cluster whose nodes
+             are all tainted, a pod without it stays Pending, Helm gives up on
+             the hook, and everything the agent created stays behind. */}}
+      {{- with include "catalyst.nodeSelector" (dict "shared" .Values.shared.scheduling) | fromYaml }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with include "catalyst.affinity" (dict "shared" .Values.shared.scheduling) | fromYaml }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with include "catalyst.tolerations" (dict "shared" .Values.shared.scheduling) | fromYamlArray }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.global.image.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -117,7 +157,11 @@ spec:
         - |
           echo "Starting Catalyst cleanup..."
 
-          # Uninstall Dapr Helm releases to clean up CRDs, ClusterRoles, etc.
+          # Uninstall the Dapr Helm releases. Helm deletes what each release
+          # rendered. Neither renders a CRD or, for root Dapr, a ClusterRole:
+          # this chart owns those and keeps both past an uninstall
+          # (helm.sh/resource-policy: keep). The ClusterRoles go below, once
+          # Dapr is gone; the CRDs stay.
           echo "Uninstalling Dapr Helm releases..."
           if helm status dapr -n {{ $daprNamespace }} >/dev/null 2>&1; then
             echo "Uninstalling dapr release from {{ $daprNamespace }}..."
@@ -146,6 +190,29 @@ spec:
           else
             echo "dapr-ext Helm release not found in {{ $daprNamespace }}"
           fi
+
+          # The Dapr control plane's ClusterRoles and bindings carry
+          # helm.sh/resource-policy: keep, so that a rollback does not take them
+          # from a running Dapr, and Helm left them behind. Dapr is gone now.
+          echo "Deleting the Dapr control plane's ClusterRoles and bindings..."
+          kubectl delete clusterrolebinding,clusterrole {{ join " " $daprClusterRoles }} --ignore-not-found=true || echo "Warning: Failed to delete the Dapr ClusterRoles"
+          {{- with $daprCRDs }}
+
+          # The Dapr CRDs stay: deleting one deletes every resource of its kind.
+          # Remove this release's ownership metadata from the ones it still
+          # owns, so that the next install adopts them whatever its release
+          # name, and an agent from before the chart owned them may upgrade
+          # them again. A CRD another owner has is left as it is.
+          echo "Releasing the Dapr CRDs this release owns..."
+          for crd in {{ join " " . }}; do
+            owner=$(kubectl get crd "$crd" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}/{.metadata.annotations.meta\.helm\.sh/release-namespace}' 2>/dev/null) || continue
+            if [ "$owner" = {{ printf "%s/%s" $.Release.Name $.Release.Namespace | quote }} ]; then
+              kubectl annotate crd "$crd" meta.helm.sh/release-name- meta.helm.sh/release-namespace- \
+                && kubectl label crd "$crd" app.kubernetes.io/managed-by- \
+                || echo "Warning: Failed to release $crd"
+            fi
+          done
+          {{- end }}
 
           
           # Uninstall OTel collector Helm releases from the agent namespace
@@ -188,9 +255,11 @@ spec:
           # Dapr is in a namespace chosen at install, which may have existed
           # before Catalyst or hold the release or a data backend, so it is not
           # this hook's to delete: remove what deleting a namespace of its own
-          # would have, the JWT key rotation, Sentry's trust bundle and CA, and
-          # the trusted CA bundle the agent mounts into Sentry.
+          # would have, the JWT key rotation, Sentry's trust bundle and CA, the
+          # trusted CA bundle the agent mounts into Sentry, and the operator's
+          # Role and binding this chart keeps past a rollback.
           echo "Removing Dapr's remaining resources from {{ $daprNamespace }}..."
+          kubectl delete rolebinding,role {{ $daprOperatorConfig }} -n {{ $daprNamespace }} --ignore-not-found=true || echo "Warning: Failed to delete the Dapr operator's Role in {{ $daprNamespace }}"
           if helm status jwt-key-rotation -n {{ $daprNamespace }} >/dev/null 2>&1; then
             helm uninstall jwt-key-rotation -n {{ $daprNamespace }} --wait || echo "Warning: Failed to uninstall jwt-key-rotation"
           fi
@@ -215,6 +284,29 @@ spec:
           elif [ -n "$PROJECT_NAMESPACES" ]; then
             echo "Found project namespaces to delete:"
             echo "$PROJECT_NAMESPACES"
+            # The agent installed each with a Helm release named after it, and
+            # deleting the namespace leaves the release's record behind. The
+            # record is in this release's namespace, or in default where an
+            # older agent stored it (LegacyReleaseNamespace in the agent), and
+            # it holds the image-pull secret. One delete in each of those two
+            # namespaces, so the hook's time does not grow with the number of
+            # projects.
+            # TODO(CAP-2970): drop default from the loop below once no agent
+            # older than CAP-2958 can have stored a record there.
+            # Only the namespace/ words: the list was read with stderr, and a
+            # warning in the selector would fail the whole delete. With none,
+            # the selector would be "name in ()", which kubectl rejects.
+            PROJECT_RELEASES=""
+            for project_ns in $PROJECT_NAMESPACES; do
+              case "$project_ns" in
+                namespace/*) PROJECT_RELEASES="${PROJECT_RELEASES:+$PROJECT_RELEASES,}${project_ns#namespace/}" ;;
+              esac
+            done
+            if [ -n "$PROJECT_RELEASES" ]; then
+              for release_ns in {{ .Release.Namespace | quote }} default; do
+                kubectl delete secret -n "$release_ns" -l "owner=helm,name in ($PROJECT_RELEASES)" --ignore-not-found=true || echo "Warning: Failed to delete the project namespaces' Helm release records from $release_ns"
+              done
+            fi
             echo "$PROJECT_NAMESPACES" | xargs -r kubectl delete --timeout=120s || echo "Warning: Some project namespaces could not be deleted"
           else
             echo "No project namespaces found"

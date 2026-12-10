@@ -4,6 +4,7 @@ templates:
   - management/configmap.yaml
   - gateway/gateway-controlplane-configmap.yaml
   - network-policies.yaml
+  - dapr-namespace.yaml
 tests:
   # -------------------------------------------------------------------------
   # global.namespaces reach every consumer
@@ -80,16 +81,15 @@ tests:
           pattern: "endpoint: shared-ratelimit-rls.data.svc.cluster.local:8081"
         template: management/configmap.yaml
 
-  - it: places the Dapr namespace policies in a chosen namespace
+  - it: pre-creates a chosen Dapr namespace
     set:
       join_token: "test-token"
       networkPolicies.enabled: true
       global.namespaces.dapr: catalyst-dapr
-    template: network-policies.yaml
-    documentSelector:
-      path: kind
-      value: Namespace
+    template: dapr-namespace.yaml
     asserts:
+      - isKind:
+          of: Namespace
       - equal:
           path: metadata.name
           value: catalyst-dapr
@@ -224,7 +224,7 @@ tests:
     asserts:
       - equal:
           path: spec.podSelector.matchExpressions[0].values
-          value: [shared-postgresql, shared-kafka]
+          value: [shared-postgresql, shared-kafka, diagrid-kafka]
 
   - it: admits projects to data backends that share Dapr's namespace
     set:
@@ -243,7 +243,7 @@ tests:
           value: cat-infra
       - equal:
           path: spec.podSelector.matchExpressions[0].values
-          value: [shared-postgresql, shared-kafka]
+          value: [shared-postgresql, shared-kafka, diagrid-kafka]
 
   - it: adds no data backend policy while the backends have namespaces of their own
     set:

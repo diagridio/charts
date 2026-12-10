@@ -1,0 +1,112 @@
+suite: Test OTel metrics collector RBAC
+templates:
+  - otel/metrics-collector-rbac.yaml
+release:
+  name: catalyst
+  namespace: cra-agent
+
+tests:
+  # The collector finds the sidecars by asking the agent, so the one Services
+  # read it keeps is the dapr-controlplane job's, in the Dapr namespace.
+  # Nothing cluster-scoped is left (CAP-3059).
+  - it: renders a role and binding when otel is enabled (default)
+    set:
+      join_token: "test-token"
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ClusterRole
+        not: true
+      - isKind:
+          of: ClusterRoleBinding
+        not: true
+
+  - it: role grants read access to services in the Dapr namespace and nothing else
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [services]
+              verbs: [get, list, watch]
+
+  - it: role follows a chosen Dapr namespace
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+      global.namespaces.dapr: catalyst-dapr
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: catalyst-dapr
+
+  # The name carries the release namespace, so two regions that share a Dapr
+  # namespace would each get their own.
+  - it: role is named after the release namespace
+    documentIndex: 0
+    release:
+      namespace: catalyst-two
+    set:
+      join_token: "test-token"
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-otel-metrics-collector-catalyst-two
+
+  # The agent installs the collector into its own namespace, which is this
+  # release's, under a fixed ServiceAccount name.
+  - it: binding ties the role to the collector service account in the release namespace
+    documentIndex: 1
+    release:
+      namespace: catalyst-two
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: RoleBinding
+      - equal:
+          path: metadata.name
+          value: catalyst-otel-metrics-collector-catalyst-two
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: catalyst-otel-metrics-collector-catalyst-two
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: catalyst-otel-metrics-collector
+              namespace: catalyst-two
+
+  # With otel off the agent installs no collector, so nothing is bound.
+  - it: renders nothing when otel is disabled
+    set:
+      join_token: "test-token"
+      agent.config.otel.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The agent defaults otel.enabled to true when its config leaves it out, so
+  # the grant must render then too, or the collector runs without it.
+  - it: renders the role and binding when otel.enabled is unset
+    set:
+      join_token: "test-token"
+      agent.config.otel.enabled: null
+    asserts:
+      - hasDocuments:
+          count: 2

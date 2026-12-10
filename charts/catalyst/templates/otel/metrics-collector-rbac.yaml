@@ -1,0 +1,51 @@
+{{- /*
+The OTel metrics collector's read on the Services of the region's Dapr control
+plane, in the Dapr namespace only (global.namespaces.dapr), for its
+dapr-controlplane scrape job. The agent installs the collector as the
+catalyst-otel-metrics-collector Helm release in this release namespace, with a
+ServiceAccount of the same name (services/catalyst/agent/internal/otel). That
+release keeps the collector's pods Role; this grant is created here, at install
+time, so the agent creates no RBAC for it at runtime.
+
+The collector holds nothing cluster-wide. It finds the sidecars it scrapes by
+asking the agent (the agent's /sd/sidecars endpoint), not by listing Services
+in every namespace, so the ClusterRole an earlier chart created here
+(catalyst-otel-metrics-collector-services-<namespace>) is gone (CAP-3059).
+
+The name carries the release namespace, so two regions that share a Dapr
+namespace would not share it either.
+*/ -}}
+{{- /*
+Defaults to true like the agent's own otel.enabled
+(services/catalyst/agent/pkg/config/otel/provider.go): left unset, the agent
+installs the collector, so this grant renders too.
+*/ -}}
+{{- if dig "otel" "enabled" true .Values.agent.config }}
+{{- $name := printf "catalyst-otel-metrics-collector-%s" .Release.Namespace }}
+{{- $daprNs := include "catalyst.daprNamespace" . }}
+# services, in the Dapr namespace: the dapr-controlplane job discovers the
+# region's Dapr control plane Services there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $daprNs }}
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $daprNs }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: catalyst-otel-metrics-collector
+    namespace: {{ .Release.Namespace }}
+{{- end }}

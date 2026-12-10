@@ -94,65 +94,223 @@ tests:
           path: kind
           value: Job
 
-  - it: should have correct ClusterRole permissions
+  # Each rule is something the script's kubectl lines, or the helm uninstall
+  # of a release it removes, deletes: see the RBAC table under "Cleanup hook"
+  # in the chart README.
+  - it: grants the ClusterRole only the rules the cleanup script needs
     set:
       join_token: "test-token"
       cleanup.enabled: true
+    documentSelector:
+      path: kind
+      value: ClusterRole
     asserts:
+      - lengthEqual:
+          path: rules
+          count: 8
       - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["namespaces"]
             verbs: ["get", "list", "delete"]
-        documentSelector:
-          path: kind
-          value: ClusterRole
       - contains:
           path: rules
           content:
             apiGroups: [""]
             resources: ["secrets", "services", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
             verbs: ["get", "list", "delete", "update"]
-        documentSelector:
-          path: kind
-          value: ClusterRole
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["apps"]
+            resources: ["deployments", "statefulsets", "daemonsets"]
+            verbs: ["get", "list", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["batch"]
+            resources: ["jobs", "cronjobs"]
+            verbs: ["get", "list", "delete"]
       - contains:
           path: rules
           content:
             apiGroups: ["policy"]
             resources: ["poddisruptionbudgets"]
             verbs: ["get", "list", "delete"]
-        documentSelector:
-          path: kind
-          value: ClusterRole
-      - contains:
-          path: rules
-          content:
-            apiGroups: ["apiextensions.k8s.io"]
-            resources: ["customresourcedefinitions"]
-            verbs: ["get", "list", "delete"]
-        documentSelector:
-          path: kind
-          value: ClusterRole
       - contains:
           path: rules
           content:
             apiGroups: ["rbac.authorization.k8s.io"]
             resources: ["clusterroles", "clusterrolebindings", "roles", "rolebindings"]
             verbs: ["get", "list", "delete"]
-        documentSelector:
-          path: kind
-          value: ClusterRole
       - contains:
           path: rules
           content:
             apiGroups: ["dapr.io"]
             resources: ["*"]
             verbs: ["get", "list", "delete"]
+
+  # Deleting a CRD deletes every resource of its kind, so the hook may only
+  # read the chart's own Dapr CRDs and take its ownership metadata off them.
+  - it: grants the ClusterRole get and patch on the chart's Dapr CRDs only, never delete
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["apiextensions.k8s.io"]
+            resources: ["customresourcedefinitions"]
+            resourceNames:
+              - components.dapr.io
+              - configurations.dapr.io
+              - httpendpoints.dapr.io
+              - mcpservers.dapr.io
+              - resiliencies.dapr.io
+              - subscriptions.dapr.io
+              - workflowaccesspolicies.dapr.io
+              - components.dapr.diagrid.io
+              - configurations.dapr.diagrid.io
+              - httpendpoints.dapr.diagrid.io
+              - mcpservers.dapr.diagrid.io
+              - resiliencies.dapr.diagrid.io
+              - subscriptions.dapr.diagrid.io
+              - workflowaccesspolicies.dapr.diagrid.io
+            verbs: ["get", "patch"]
+
+  - it: grants nothing on the CRDs dapr.crds.exclude leaves to another owner
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+      dapr.crds.exclude:
+        - components.dapr.io
+        - configurations.dapr.io
+        - httpendpoints.dapr.io
+        - mcpservers.dapr.io
+        - resiliencies.dapr.io
+        - subscriptions.dapr.io
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules[?(@.apiGroups[0] == 'apiextensions.k8s.io')].resourceNames
+          value:
+            - workflowaccesspolicies.dapr.io
+            - components.dapr.diagrid.io
+            - configurations.dapr.diagrid.io
+            - httpendpoints.dapr.diagrid.io
+            - mcpservers.dapr.diagrid.io
+            - resiliencies.dapr.diagrid.io
+            - subscriptions.dapr.diagrid.io
+            - workflowaccesspolicies.dapr.diagrid.io
+
+  # An empty resourceNames would grant every CRD in the cluster.
+  - it: grants nothing on CRDs and releases none with dapr.crds.enabled false
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+      dapr.crds.enabled: false
+    asserts:
+      - lengthEqual:
+          path: rules
+          count: 7
         documentSelector:
           path: kind
           value: ClusterRole
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "kubectl annotate crd"
+        documentSelector:
+          path: kind
+          value: Job
+
+  # The Dapr ClusterRoles carry helm.sh/resource-policy: keep, so Helm leaves
+  # them behind; the hook deletes them once Dapr is uninstalled, the operator's
+  # per-project one with them. It has no ClusterRoleBinding, which
+  # --ignore-not-found lets through.
+  - it: deletes the Dapr ClusterRoles and bindings after uninstalling Dapr
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    release:
+      namespace: "my-catalyst-ns"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "(?s)helm uninstall dapr-ext .*kubectl delete clusterrolebinding,clusterrole catalyst-dapr-operator-my-catalyst-ns catalyst-dapr-scheduler-my-catalyst-ns catalyst-dapr-sentry-my-catalyst-ns catalyst-dapr-operator-project-my-catalyst-ns --ignore-not-found=true"
+
+  # The default Dapr namespace takes the operator's Role and binding with it.
+  - it: leaves the operator's Role to the deleted default Dapr namespace
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    release:
+      namespace: "my-catalyst-ns"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "kubectl delete rolebinding,role"
+
+  # The CRDs stay. Taking this release's ownership off them lets the next
+  # install adopt them under any release name, and an agent from before the
+  # chart owned them upgrade them again.
+  - it: releases the Dapr CRDs this release still owns, and only those
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    release:
+      name: "region-a"
+      namespace: "my-catalyst-ns"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "for crd in components.dapr.io configurations.dapr.io httpendpoints.dapr.io mcpservers.dapr.io resiliencies.dapr.io subscriptions.dapr.io workflowaccesspolicies.dapr.io components.dapr.diagrid.io configurations.dapr.diagrid.io httpendpoints.dapr.diagrid.io mcpservers.dapr.diagrid.io resiliencies.dapr.diagrid.io subscriptions.dapr.diagrid.io workflowaccesspolicies.dapr.diagrid.io; do"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if \[ "\$owner" = "region-a/my-catalyst-ns" \]; then'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'kubectl annotate crd "\$crd" meta.helm.sh/release-name- meta.helm.sh/release-namespace-'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'kubectl label crd "\$crd" app.kubernetes.io/managed-by-'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "kubectl delete crd"
+
+  # The agent installs Dapr with no sidecar-injector webhook, and garbage
+  # collection, not the hook, removes a Deployment's ReplicaSets.
+  - it: grants the ClusterRole nothing on webhook configurations or ReplicaSets
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["admissionregistration.k8s.io"]
+          any: true
+      - notContains:
+          path: rules[?(@.apiGroups[0] == 'apps')].resources
+          content: replicasets
 
   - it: should use correct TTL for cleanup job
     set:
@@ -166,6 +324,60 @@ tests:
         documentSelector:
           path: kind
           value: Job
+
+  # A cleanup pod that cannot schedule never runs, and the uninstall leaves
+  # everything the agent created behind, so it follows shared.scheduling like
+  # every other Catalyst pod.
+  - it: schedules the cleanup job with shared.scheduling
+    set:
+      join_token: "test-token"
+      shared.scheduling.nodeSelector:
+        pool: catalyst
+      shared.scheduling.tolerations:
+        - key: dedicated
+          operator: Equal
+          value: catalyst
+          effect: NoSchedule
+      shared.scheduling.affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: pool
+                    operator: In
+                    values: [catalyst]
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            pool: catalyst
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: dedicated
+              operator: Equal
+              value: catalyst
+              effect: NoSchedule
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key
+          value: pool
+
+  - it: renders no scheduling on the cleanup job by default
+    set:
+      join_token: "test-token"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.affinity
 
   - it: should reference the correct service account in ClusterRoleBinding
     set:
@@ -235,6 +447,13 @@ tests:
         documentSelector:
           path: kind
           value: Job
+      # The operator's Role and binding there carry keep, so Helm leaves them.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "kubectl delete rolebinding,role catalyst-dapr-operator-config-my-catalyst-ns -n custom-dapr-ns --ignore-not-found=true"
+        documentSelector:
+          path: kind
+          value: Job
 
   - it: keeps a Dapr namespace it shares with the release
     set:
@@ -277,3 +496,27 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: "kubectl delete configmap catalyst-trusted-ca -n cat-infra"
+
+  - it: deletes the Helm release records of the project namespaces it deletes
+    set:
+      join_token: "test-token"
+      cleanup.enabled: true
+    release:
+      namespace: "my-catalyst-ns"
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      # The agent stores them in its own namespace; an older agent stored them
+      # in default.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'for release_ns in "my-catalyst-ns" default; do'
+      # Selected by the project namespace's name only, so another install's or
+      # a user's releases are never touched.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'PROJECT_RELEASES="\$\{PROJECT_RELEASES:\+\$PROJECT_RELEASES,\}\$\{project_ns#namespace/\}"'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'kubectl delete secret -n "\$release_ns" -l "owner=helm,name in \(\$PROJECT_RELEASES\)"'

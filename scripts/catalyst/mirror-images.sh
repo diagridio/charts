@@ -255,12 +255,13 @@ agent_config() {
   '
 }
 
-# agent_images FILE DAPR_VERSION ROTATION_IMAGE: the last two are the chart's
-# catalyst.diagrid.io/dapr-version and catalyst.diagrid.io/jwt-rotation-image
-# annotations, what the agent deploys where the values leave the Dapr image tag
-# or the rotation image empty. A value the render sets wins.
+# agent_images FILE DAPR_VERSION ROTATION_IMAGE KAFKA_IMAGE: the last three are
+# the chart's catalyst.diagrid.io/dapr-version, jwt-rotation-image and
+# kafka-image annotations, what the agent deploys where the values leave the
+# Dapr image tag or the rotation image empty, and the Kafka it runs when the
+# values create one. A value the render sets wins.
 agent_images() {
-  awk -F'\t' -v dapr_default="$2" -v rotation_default="$3" '
+  awk -F'\t' -v dapr_default="$2" -v rotation_default="$3" -v kafka_default="$4" '
     { v[$1] = $2 }
     function img(section, reg, name, tag, digest,   ref) {
       if (name == "" || (tag == "" && digest == "")) return
@@ -284,6 +285,18 @@ agent_images() {
       reg = either(v[p "rotation_image_registry"], either(v[p "rotation_image.registry"], d_reg))
       if (reg != "")
         img("internal_dapr.sentry.jwt", reg, either(v[p "rotation_image.name"], d_name), either(v[p "rotation_image.tag"], d_tag), "")
+      # The Kafka the agent runs with global.kafka.create: true. Only its
+      # registry comes from the config; the default splits after Diagrid'"'"'s
+      # registry prefix, so apache/kafka stays whole.
+      if (v["project.default_managed_pubsub_type"] == "kafka-shared-selfhosted") {
+        if (match(kafka_default, /\/reg-[dp]-common-docker[^\/]*\//)) {
+          k_reg = substr(kafka_default, 1, RSTART + RLENGTH - 2); k_name = substr(kafka_default, RSTART + RLENGTH); k_tag = ""
+          if (match(k_name, /:[^:\/]+$/)) { k_tag = substr(k_name, RSTART + 1); k_name = substr(k_name, 1, RSTART - 1) }
+          img("project.selfhosted_kafka", either(v["project.selfhosted_kafka.image_registry"], k_reg), k_name, k_tag, "")
+        } else {
+          print "warning: cannot split the chart'"'"'s kafka-image annotation \"" kafka_default "\" after a Diagrid registry prefix; the Kafka image is not mirrored" > "/dev/stderr"
+        }
+      }
     }
   ' "$1"
 }
@@ -321,14 +334,16 @@ if ! render --set global.image.registry= > "$WORK/render.yaml" \
 fi
 agent_config < "$WORK/render.yaml" > "$WORK/agent-config.txt"
 agent_config < "$WORK/render-mirror.yaml" > "$WORK/agent-config-mirror.txt"
-# Where your values leave the Dapr control plane or the JWT key rotation job to
-# the agent, the chart's annotations name what the agent deploys. A chart
-# released before them lists those two under Runtime Images in its README.
+# Where your values leave the Dapr control plane, the JWT key rotation job or
+# Kafka to the agent, the chart's annotations name what the agent deploys. A
+# chart released before them lists the first two under Runtime Images in its
+# README.
 helm show chart "$CHART" ${CHART_VERSION:+--version "$CHART_VERSION"} > "$WORK/chart.yaml"
 DAPR_DEFAULT=$(chart_annotation catalyst.diagrid.io/dapr-version < "$WORK/chart.yaml")
 ROTATION_DEFAULT=$(chart_annotation catalyst.diagrid.io/jwt-rotation-image < "$WORK/chart.yaml")
-agent_images "$WORK/agent-config.txt" "$DAPR_DEFAULT" "$ROTATION_DEFAULT" > "$WORK/agent-images.txt"
-agent_images "$WORK/agent-config-mirror.txt" "$DAPR_DEFAULT" "$ROTATION_DEFAULT" > "$WORK/agent-images-mirror.txt"
+KAFKA_DEFAULT=$(chart_annotation catalyst.diagrid.io/kafka-image < "$WORK/chart.yaml")
+agent_images "$WORK/agent-config.txt" "$DAPR_DEFAULT" "$ROTATION_DEFAULT" "$KAFKA_DEFAULT" > "$WORK/agent-images.txt"
+agent_images "$WORK/agent-config-mirror.txt" "$DAPR_DEFAULT" "$ROTATION_DEFAULT" "$KAFKA_DEFAULT" > "$WORK/agent-images-mirror.txt"
 
 for section in internal_dapr internal_dapr.sentry.jwt; do
   grep -q "^${section} " "$WORK/agent-images.txt" && continue

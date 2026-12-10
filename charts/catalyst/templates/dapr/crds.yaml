@@ -1,0 +1,14 @@
+{{- /*
+The Dapr CRDs, in the dapr.io and dapr.diagrid.io groups, owned by this release
+from its first install. See
+catalyst.daprCRDs (dapr/_helpers.tpl) for which ones a render leaves to
+crds-adoption.yaml.
+*/}}
+{{- if .Values.dapr.crds.enabled }}
+{{- range (include "catalyst.daprCRDs" . | fromJsonArray) }}
+{{- if has .state (list "absent" "ours") }}
+---
+{{ include "catalyst.daprCRD" (dict "crd" . "adopt" false "context" $) }}
+{{- end }}
+{{- end }}
+{{- end }}

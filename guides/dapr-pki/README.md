@@ -8,12 +8,12 @@ For the chart values that point Catalyst at your PKI, see the [`agent.config.int
 
 ```bash
 # Install cert-manager
-helm repo add jetstack https://charts.jetstack.io
-helm install cert-manager jetstack/cert-manager \
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
   --namespace cert-manager \
   --create-namespace \
-  --version v1.12.0 \
-  --set installCRDs=true
+  --version v1.19.2 \
+  --set crds.enabled=true \
+  --wait
 
 # Install trust-manager
 helm upgrade trust-manager oci://quay.io/jetstack/charts/trust-manager \

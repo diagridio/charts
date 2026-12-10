@@ -50,7 +50,10 @@ while IFS= read -r file; do
     if grep -q "\-\-version [0-9]" "$file"; then
         cp "$file" "${file}.bak"
         
-        sed -i.tmp "s/--version [0-9.a-zA-Z-]*/--version $NEW_VERSION/g" "$file"
+        # Only a literal version that starts with a digit is replaced. A
+        # pattern that can match nothing would also rewrite
+        # `--version "${VERSION}"` into `--version 1.2.3"${VERSION}"`.
+        sed -i.tmp "s/--version [0-9][0-9.a-zA-Z-]*/--version $NEW_VERSION/g" "$file"
         
         rm -f "${file}.tmp"
         
@@ -66,6 +69,15 @@ while IFS= read -r file; do
         echo "  - No --version pattern found in $file"
     fi
 done <<< "$README_FILES"
+
+# A version glued to the next character is a command a customer cannot paste.
+# Fail the release instead of publishing it.
+# shellcheck disable=SC2086 # README_FILES is one path per line, none with spaces
+if BROKEN=$(grep -nE -- "--version [0-9][0-9.a-zA-Z-]*[^0-9.a-zA-Z[:space:]\\\\-]" $README_FILES); then
+    echo "Error: a --version is followed directly by another character:" 1>&2
+    echo "$BROKEN" 1>&2
+    exit 1
+fi
 
 echo ""
 echo "Summary:"

@@ -1,0 +1,144 @@
+suite: Test agent.config.internal_dapr.disable_dapr_io_api_group runs the region without dapr.io
+# A region without the dapr.io API group can share a cluster with an
+# open-source Dapr (CAP-3083): the chart ships only the dapr.diagrid.io CRDs and
+# never looks at a dapr.io one, Management reads only dapr.diagrid.io, and the
+# wait-for-dapr-config init container polls the Configuration the agent writes
+# there. The agent and root Dapr take the setting from the agent's config.
+templates:
+  - agent/configmap.yaml
+  - dapr/crds.yaml
+  - dapr/crds-adoption.yaml
+  - management/configmap.yaml
+  - management/deployment.yaml
+  - gateway/configmap.yaml
+  - gateway/deployment.yaml
+release:
+  name: catalyst
+  namespace: cra-agent
+set:
+  join_token: "test-token"
+tests:
+  - it: is off by default for the agent and Management
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^internal_dapr:\\n(?:  .*\\n)*?  disable_dapr_io_api_group: false$"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^disable_dapr_io_api_group: false$"
+        template: management/configmap.yaml
+
+  - it: turns on for the agent and Management when set
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^internal_dapr:\\n(?:  .*\\n)*?  disable_dapr_io_api_group: true$"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^disable_dapr_io_api_group: true$"
+        template: management/configmap.yaml
+
+  - it: ignores a management.config override, so Management cannot disagree with the agent
+    set:
+      management.config.disable_dapr_io_api_group: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^disable_dapr_io_api_group: false$"
+        template: management/configmap.yaml
+
+  - it: accepts a dapr.io CRD in dapr.crds.exclude, which it renders none of anyway
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+      dapr.crds.exclude:
+        - components.dapr.io
+    template: dapr/crds.yaml
+    asserts:
+      - notFailedTemplate: {}
+      - hasDocuments:
+          count: 7
+
+  - it: renders only the seven dapr.diagrid.io CRDs
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    template: dapr/crds.yaml
+    asserts:
+      - hasDocuments:
+          count: 7
+      - matchRegex:
+          path: metadata.name
+          pattern: "\\.dapr\\.diagrid\\.io$"
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+      - equal:
+          path: metadata.name
+          value: components.dapr.diagrid.io
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: workflowaccesspolicies.dapr.diagrid.io
+        documentIndex: 6
+
+  # The open-source Dapr's own release owns the dapr.io CRDs. With dapr.io on,
+  # the chart refuses to take them over; without it, it never looks.
+  - it: leaves the dapr.io CRDs of an open-source Dapr in the cluster alone
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    kubernetesProvider:
+      scheme:
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: dapr
+              meta.helm.sh/release-namespace: dapr-system
+    asserts:
+      - hasDocuments:
+          count: 7
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  - it: waits for Management's Configuration in dapr.io by default
+    template: management/deployment.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[?(@.name == "wait-for-dapr-config")].command[2]
+          pattern: "kubectl get configurations\\.dapr\\.io \"\\$\\{cfg\\}\""
+
+  - it: waits for Management's Configuration in dapr.diagrid.io without dapr.io
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    template: management/deployment.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[?(@.name == "wait-for-dapr-config")].command[2]
+          pattern: "kubectl get configurations\\.dapr\\.diagrid\\.io \"\\$\\{cfg\\}\""
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[?(@.name == "wait-for-dapr-config")].command[2]
+          pattern: "Configuration\\.dapr\\.io/"
+
+  - it: waits for the gateway's Configuration in dapr.diagrid.io without dapr.io
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    template: gateway/deployment.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[?(@.name == "wait-for-dapr-config")].command[2]
+          pattern: "kubectl get configurations\\.dapr\\.diagrid\\.io \"\\$\\{cfg\\}\""

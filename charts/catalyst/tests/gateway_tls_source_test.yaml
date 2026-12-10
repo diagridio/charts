@@ -1,0 +1,261 @@
+suite: Test Gateway TLS source
+templates:
+  - gateway/certificate.yaml
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+  - gateway/tls-secret.yaml
+  - agent/configmap.yaml
+  - agent/deployment.yaml
+release:
+  name: rel
+  namespace: cra-agent
+tests:
+  - it: issues nothing by default, since the default source is a secret you supply
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.existingSecret: my-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: gateway/certificate.yaml
+
+  - it: selfSigned creates the bootstrap issuer, the CA, its issuer and the certificate
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: Issuer
+        documentIndex: 0
+      - exists:
+          path: spec.selfSigned
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: rel-gateway-ca
+        documentIndex: 1
+      - equal:
+          path: spec.isCA
+          value: true
+        documentIndex: 1
+      - equal:
+          path: spec.ca.secretName
+          value: rel-gateway-ca
+        documentIndex: 2
+
+  # Clients and sidecars hold this CA in their trust stores, so a renewal must
+  # not re-key it, and it must not expire on the leaf's schedule.
+  - it: selfSigned CA is long-lived and keeps its key
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 87600h
+      - equal:
+          path: spec.renewBefore
+          value: 720h
+      - equal:
+          path: spec.privateKey.rotationPolicy
+          value: Never
+
+  # cert-manager refuses a renewBefore that is not shorter than the duration,
+  # so a shorter CA lifetime needs a shorter renewBefore beside it.
+  - it: selfSigned CA lifetime and renewal both come from values
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+      gateway.tls.selfSigned.caDuration: 720h
+      gateway.tls.selfSigned.caRenewBefore: 240h
+    template: gateway/certificate.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 720h
+      - equal:
+          path: spec.renewBefore
+          value: 240h
+
+  - it: selfSigned certificate is signed by the region CA into the secret the gateway mounts
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    asserts:
+      - isKind:
+          of: Certificate
+        template: gateway/certificate.yaml
+        documentIndex: 3
+      - equal:
+          path: spec.secretName
+          value: rel-gateway-tls
+        template: gateway/certificate.yaml
+        documentIndex: 3
+      - equal:
+          path: spec.dnsNames
+          value: ["*.myregion.example.com"]
+        template: gateway/certificate.yaml
+        documentIndex: 3
+      - equal:
+          path: spec.issuerRef
+          value:
+            name: rel-gateway-ca
+            kind: Issuer
+            group: cert-manager.io
+        template: gateway/certificate.yaml
+        documentIndex: 3
+      - equal:
+          path: spec.duration
+          value: 2160h
+        template: gateway/certificate.yaml
+        documentIndex: 3
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: wildcard-tls-certs
+            secret:
+              secretName: rel-gateway-tls
+        template: gateway/deployment.yaml
+        documentIndex: 0
+
+  # The agent hands the CA to every sidecar so they trust the gateway.
+  - it: selfSigned tells the agent where the CA is without caFile
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: agent/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "ca_file: ca.crt"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "name: rel-gateway-tls"
+
+  - it: issuer issues one certificate from the named ClusterIssuer
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: issuer
+      gateway.tls.issuerRef.name: letsencrypt
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Certificate
+      - equal:
+          path: spec.issuerRef
+          value:
+            name: letsencrypt
+            kind: ClusterIssuer
+            group: cert-manager.io
+      - equal:
+          path: spec.secretName
+          value: rel-gateway-tls
+
+  - it: issuer accepts a namespaced Issuer
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: issuer
+      gateway.tls.issuerRef.name: corp-ca
+      gateway.tls.issuerRef.kind: Issuer
+      gateway.tls.dnsNames: ["catalyst-api.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - equal:
+          path: spec.issuerRef.kind
+          value: Issuer
+      - equal:
+          path: spec.dnsNames
+          value: ["catalyst-api.example.com"]
+
+  # A public CA such as Let's Encrypt has nothing to distribute; a private one
+  # names its key with caFile, as with a secret you supply.
+  - it: issuer distributes a CA only when caFile names one
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: issuer
+      gateway.tls.issuerRef.name: letsencrypt
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: agent/configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "ca_file: ca.crt"
+
+  - it: fails when a cert-manager source is not enabled
+    set:
+      join_token: "test-token"
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.tls.source selfSigned needs gateway.tls.enabled: true"
+
+  - it: fails when a cert-manager source is given a secret as well
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.existingSecret: my-tls
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.tls.source selfSigned has cert-manager write the secret; remove gateway.tls.existingSecret, cert and key, or use source: secret"
+
+  - it: fails without dnsNames
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+    template: gateway/certificate.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: 'gateway.tls.source selfSigned needs gateway.tls.dnsNames, such as ["*.<region domain>"]'
+
+  - it: fails when issuer names no issuer
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: issuer
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.tls.source issuer needs gateway.tls.issuerRef.name: the cert-manager Issuer or ClusterIssuer to sign with"
+
+  # The agent reads the gateway's CA once at start. Switching selfSigned to an
+  # issuer can leave its config unchanged, so the gateway.tls values roll it.
+  - it: a change to gateway.tls restarts the agent
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: agent/deployment.yaml
+    asserts:
+      - exists:
+          path: spec.template.metadata.annotations["checksum/gateway-tls"]

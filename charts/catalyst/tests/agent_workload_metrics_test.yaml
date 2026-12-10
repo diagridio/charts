@@ -1,0 +1,30 @@
+suite: Test agent workload metrics report
+templates:
+  - agent/configmap.yaml
+
+tests:
+  - it: reports workload metrics off while management serves none
+    set:
+      join_token: "test-token"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "\\nworkload_metrics:\\n\\s+enabled: false\\n"
+
+  - it: reports workload metrics on when management serves them
+    set:
+      join_token: "test-token"
+      management.config.workload_metrics.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "\\nworkload_metrics:\\n\\s+enabled: true\\n"
+
+  - it: follows management rather than an agent value
+    set:
+      join_token: "test-token"
+      agent.config.workload_metrics.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "\\nworkload_metrics:\\n\\s+enabled: false\\n"

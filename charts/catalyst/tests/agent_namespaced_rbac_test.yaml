@@ -1,0 +1,351 @@
+suite: Test agent namespaced RBAC
+templates:
+  - agent/rbac.yaml
+  - agent/rbac-namespaced.yaml
+  - dapr-namespace.yaml
+release:
+  namespace: cra-agent
+
+tests:
+  # ---------------------------------------------------------------------------
+  # What the ClusterRole no longer carries (CAP-2961)
+  # ---------------------------------------------------------------------------
+
+  # Nothing the agent runs, and no chart it installs, patches an event or a
+  # lease: the dapr-operator Role grants events create and leases without
+  # patch, the CRA chart's Role leases without patch.
+  - it: grants no patch on events or leases
+    template: agent/rbac.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: ClusterRole
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["events"]
+            verbs: ["create"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["coordination.k8s.io"]
+            resources: ["leases"]
+            verbs: ["get", "list", "watch", "create", "update", "delete"]
+      - notExists:
+          path: rules[?(@.resources[?(@ == "events" || @ == "leases")])].verbs[?(@ == "patch" || @ == "*")]
+
+  # Each of these is used in one fixed namespace only, so it is a Role there.
+  - it: grants LimitRanges, batch, EndpointSlices and Argo CD Applications nowhere cluster-wide
+    template: agent/rbac.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+      agent.config.host.dedicated_region: true
+    asserts:
+      - notExists:
+          path: rules[?(@.resources[?(@ == "limitranges" || @ == "endpointslices" || @ == "applications")])]
+      - notExists:
+          path: rules[?(@.apiGroups[?(@ == "batch" || @ == "discovery.k8s.io" || @ == "argoproj.io")])]
+
+  # The gVisor sandbox Provider is built only with sandbox.enabled, so a region
+  # without it holds neither grant.
+  - it: grants no sandbox access by default
+    template: agent/rbac.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - notExists:
+          path: rules[?(@.apiGroups[?(@ == "agents.x-k8s.io" || @ == "node.k8s.io")])]
+
+  - it: grants sandboxes and RuntimeClass get with sandbox enabled
+    template: agent/rbac.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+      agent.config.sandbox.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["agents.x-k8s.io"]
+            resources: ["sandboxes"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["node.k8s.io"]
+            resources: ["runtimeclasses"]
+            verbs: ["get"]
+
+  # ---------------------------------------------------------------------------
+  # The Roles, one per namespace, sorted by namespace, each followed by its
+  # RoleBinding
+  # ---------------------------------------------------------------------------
+  - it: grants LimitRanges read in the agent's own namespace
+    template: agent/rbac-namespaced.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.namespace
+          value: cra-agent
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["limitranges"]
+              verbs: ["get", "list"]
+
+  - it: grants only the kubernetes EndpointSlice in default
+    template: agent/rbac-namespaced.yaml
+    documentIndex: 2
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.namespace
+          value: default
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["discovery.k8s.io"]
+              resources: ["endpointslices"]
+              resourceNames: ["kubernetes"]
+              verbs: ["get"]
+
+  - it: grants LimitRanges read and the jwt-key-rotation CronJob in the Dapr namespace
+    template: agent/rbac-namespaced.yaml
+    documentIndex: 4
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["limitranges"]
+              verbs: ["get", "list"]
+            - apiGroups: ["batch"]
+              resources: ["cronjobs", "jobs"]
+              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  - it: binds each Role to the agent's ServiceAccount
+    template: agent/rbac-namespaced.yaml
+    set:
+      join_token: "test-token"
+    asserts:
+      # Three namespaces, a Role and a RoleBinding each.
+      - hasDocuments:
+          count: 6
+      - isKind:
+          of: RoleBinding
+        documentIndex: 5
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+        documentIndex: 5
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: RELEASE-NAME-agent-sa
+              namespace: cra-agent
+        documentIndex: 5
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: RELEASE-NAME-agent-sa-cra-agent
+        documentIndex: 5
+      # In its own namespace the Role keeps the ServiceAccount's name.
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-agent-sa
+        documentIndex: 0
+
+  # Two regions in one cluster, each in its own release namespace with the
+  # same ServiceAccount name, must not both claim default/<sa>: Helm would
+  # refuse the second install over ownership of the first's objects.
+  - it: names the Role in default after the release namespace (first region)
+    template: agent/rbac-namespaced.yaml
+    set:
+      join_token: "test-token"
+    asserts:
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-agent-sa-cra-agent
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-agent-sa-cra-agent
+        documentIndex: 3
+
+  - it: names the Role in default after the release namespace (second region)
+    template: agent/rbac-namespaced.yaml
+    release:
+      namespace: region-b
+    set:
+      join_token: "test-token"
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: default
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-agent-sa-region-b
+        documentIndex: 0
+      - notEqual:
+          path: metadata.name
+          value: RELEASE-NAME-agent-sa-cra-agent
+        documentIndex: 0
+
+  # Past 63 characters the release namespace becomes a hash, not a truncation
+  # that two long namespaces sharing a prefix would collide on.
+  - it: keeps a long name within 63 characters and unique per release namespace
+    template: agent/rbac-namespaced.yaml
+    release:
+      namespace: a-very-long-release-namespace-for-a-region-in-a-shared-cluster
+    set:
+      join_token: "test-token"
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: default
+        documentIndex: 2
+      - matchRegex:
+          path: metadata.name
+          pattern: ^RELEASE-NAME-agent-sa-[0-9a-f]{10}$
+        documentIndex: 2
+
+  # catalyst-dapr sorts before cra-agent, so its Role comes first.
+  - it: follows a chosen Dapr namespace
+    template: agent/rbac-namespaced.yaml
+    documentIndex: 0
+    set:
+      join_token: "test-token"
+      global.namespaces.dapr: catalyst-dapr
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: catalyst-dapr
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["batch"]
+            resources: ["cronjobs", "jobs"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # Two Roles with one name in one namespace would fail the install.
+  - it: renders one Role when Dapr shares the release namespace
+    template: agent/rbac-namespaced.yaml
+    set:
+      join_token: "test-token"
+      global.namespaces.dapr: cra-agent
+    asserts:
+      # cra-agent and default, a Role and a RoleBinding each.
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: metadata.namespace
+          value: cra-agent
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["limitranges"]
+              verbs: ["get", "list"]
+            - apiGroups: ["batch"]
+              resources: ["cronjobs", "jobs"]
+              verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+        documentIndex: 0
+
+  # ---------------------------------------------------------------------------
+  # The Dapr namespace exists before its Role is applied
+  # ---------------------------------------------------------------------------
+  - it: pre-creates the Dapr namespace without network policies
+    template: dapr-namespace.yaml
+    set:
+      join_token: "test-token"
+    asserts:
+      - isKind:
+          of: Namespace
+      - equal:
+          path: metadata.name
+          value: root-dapr-system
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+      # Argo CD renders with helm template, so the lookup guard never skips
+      # this, and Argo CD ignores the Helm annotation: without its own, a prune
+      # or a cascading delete of the Application would delete Dapr's namespace.
+      - equal:
+          path: metadata.annotations["argocd.argoproj.io/sync-options"]
+          value: Prune=false,Delete=false
+
+  - it: does not pre-create the release namespace
+    template: dapr-namespace.yaml
+    set:
+      join_token: "test-token"
+      global.namespaces.dapr: cra-agent
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # Upgrading a region installed before the chart pre-created the Dapr
+  # namespace: the agent created it, so the lookup guard skips the Namespace
+  # (Helm would refuse to adopt it), and the Role must still land in it.
+  - it: skips an existing Dapr namespace on upgrade and still grants the Role in it
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme:
+        "v1/Namespace":
+          gvr:
+            version: v1
+            resource: namespaces
+          namespaced: false
+      objects:
+        - kind: Namespace
+          apiVersion: v1
+          metadata:
+            name: root-dapr-system
+    set:
+      join_token: "test-token"
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: dapr-namespace.yaml
+      - isKind:
+          of: Role
+        template: agent/rbac-namespaced.yaml
+        documentIndex: 4
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+        template: agent/rbac-namespaced.yaml
+        documentIndex: 4
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["batch"]
+            resources: ["cronjobs", "jobs"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+        template: agent/rbac-namespaced.yaml
+        documentIndex: 4

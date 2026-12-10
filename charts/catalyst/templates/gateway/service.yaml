@@ -31,6 +31,26 @@ spec:
       protocol: TCP
   type: {{ .Values.gateway.envoy.service.type }}
 ---
+{{- if .Values.gateway.clusterLocal.enabled }}
+# The cluster-local listener, for apps in this cluster only. Always ClusterIP,
+# and never part of gateway.envoy.service, so no load balancer forwards it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.gateway.clusterLocal.service.name }}
+  labels:
+    {{- include "gateway.envoy.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gateway.envoy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.gateway.clusterLocal.port }}
+      targetPort: cluster-local
+      protocol: TCP
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:

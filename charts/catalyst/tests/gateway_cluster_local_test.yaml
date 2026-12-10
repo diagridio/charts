@@ -1,0 +1,193 @@
+suite: gateway cluster-local listener
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+  - gateway/service.yaml
+  - network-policies.yaml
+tests:
+  # Off by default: nothing in the region answers on a port the load balancer
+  # does not forward, and the gateway Service is unchanged.
+  - it: serves no cluster-local listener by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_CLUSTER_LOCAL_PORT
+            value: "8081"
+        documentIndex: 1
+        template: gateway/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "envoy")].ports
+          content:
+            name: cluster-local
+            containerPort: 8081
+            protocol: TCP
+        documentIndex: 0
+        template: gateway/deployment.yaml
+      - hasDocuments:
+          count: 2
+        template: gateway/service.yaml
+
+  - it: passes the port to the gateway and opens it on Envoy
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_CLUSTER_LOCAL_PORT
+            value: "8081"
+        documentIndex: 1
+        template: gateway/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "envoy")].ports
+          content:
+            name: cluster-local
+            containerPort: 8081
+            protocol: TCP
+        documentIndex: 0
+        template: gateway/deployment.yaml
+
+  - it: exposes the port only on a ClusterIP Service of its own
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+      gateway.envoy.service.type: LoadBalancer
+    asserts:
+      - hasDocuments:
+          count: 3
+        template: gateway/service.yaml
+      - equal:
+          path: spec.type
+          value: ClusterIP
+        documentSelector:
+          path: metadata.name
+          value: gateway-envoy-internal
+        template: gateway/service.yaml
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 8081
+              targetPort: cluster-local
+              protocol: TCP
+        documentSelector:
+          path: metadata.name
+          value: gateway-envoy-internal
+        template: gateway/service.yaml
+      - notContains:
+          path: spec.ports
+          content:
+            name: http
+            port: 8081
+            targetPort: cluster-local
+            protocol: TCP
+        documentSelector:
+          path: metadata.name
+          value: gateway-envoy
+        template: gateway/service.yaml
+
+  - it: follows a custom port and Service name
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+      gateway.clusterLocal.port: 9081
+      gateway.clusterLocal.service.name: my-internal-gateway
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_CLUSTER_LOCAL_PORT
+            value: "9081"
+        documentIndex: 1
+        template: gateway/deployment.yaml
+      - equal:
+          path: spec.ports[0].port
+          value: 9081
+        documentSelector:
+          path: metadata.name
+          value: my-internal-gateway
+        template: gateway/service.yaml
+
+  - it: leaves the gateway's network policy open to any source when off
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - ipBlock:
+                    cidr: 0.0.0.0/0
+        documentSelector:
+          path: metadata.name
+          value: allow-ingress-gateway
+        template: network-policies.yaml
+
+  - it: admits the cluster-local port from pods in the cluster only
+    set:
+      join_token: "test-token"
+      networkPolicies.enabled: true
+      gateway.clusterLocal.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - ipBlock:
+                    cidr: 0.0.0.0/0
+              ports:
+                - port: 8080
+                - port: 8443
+                - port: 9091
+            - from:
+                - namespaceSelector: {}
+              ports:
+                - port: 8081
+        documentSelector:
+          path: metadata.name
+          value: allow-ingress-gateway
+        template: network-policies.yaml
+
+  # The pod already listens on these, so Envoy would refuse the listener.
+  - it: refuses a port the HTTP listener uses
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+      gateway.clusterLocal.port: 8080
+    template: gateway/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.clusterLocal.port 8080 is also gateway.envoy.service.targetPort; choose another port"
+
+  - it: refuses a port the HTTPS listener uses
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+      gateway.clusterLocal.port: 8443
+    template: gateway/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.clusterLocal.port 8443 is also the HTTPS listener; choose another port"
+
+  - it: refuses Envoy's health port
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.enabled: true
+      gateway.clusterLocal.port: 9091
+    template: gateway/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gateway.clusterLocal.port 9091 is also gateway.envoy.health.port; choose another port"
+
+  - it: ignores the port while the listener is off
+    set:
+      join_token: "test-token"
+      gateway.clusterLocal.port: 8080
+    template: gateway/deployment.yaml
+    asserts:
+      - notFailedTemplate: {}

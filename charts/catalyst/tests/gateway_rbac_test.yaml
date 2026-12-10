@@ -1,0 +1,33 @@
+suite: Test gateway RBAC
+templates:
+  - gateway/rbac.yaml
+release:
+  name: catalyst
+  namespace: catalyst-region
+set:
+  join_token: "test-token"
+
+tests:
+  # The gateway finds the project namespaces with a Namespace watch and reads
+  # Services and EndpointSlices only in those (services/catalyst/pkg/nscache).
+  # Without the Namespace read it would watch no namespace and route nothing.
+  - it: grants get, list and watch on Namespaces cluster-wide
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules[?(@.resources[0] == 'namespaces')].verbs
+          value: ["get", "list", "watch"]
+
+  - it: grants get, list and watch on Services and EndpointSlices
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules[?(@.resources[0] == 'services')].verbs
+          value: ["get", "list", "watch"]
+      - equal:
+          path: rules[?(@.resources[0] == 'endpointslices')].verbs
+          value: ["get", "list", "watch"]

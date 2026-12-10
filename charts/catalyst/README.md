@@ -81,71 +81,83 @@ anti-affinity outright rather than merging with it.
 
 ### Permissions (RBAC)
 
-Catalyst is a self-managing infrastructure platform: not a static set of workloads, the Catalyst **agent** acts as an in-cluster provisioner that creates and manages a Dapr control plane, dapr sidecars, dapr CRDs, and optionally supporting infrastructure (Kafka, PostgreSQL, Redis, vcluster, sandboxes) **on demand** as you create Catalyst projects and resources. Because the exact resource set and target namespaces are decided at runtime, not at install time, the agent is granted a **cluster-scoped** role. The management and gateway components are scoped more narrowly.
+Catalyst is a self-managing infrastructure platform: not a static set of workloads, the Catalyst **agent** acts as an in-cluster provisioner that creates and manages a Dapr control plane, dapr sidecars, and optionally supporting infrastructure (Kafka, PostgreSQL, Redis, sandboxes) **on demand** as you create Catalyst projects and resources. Because the exact resource set and target namespaces are decided at runtime, not at install time, the agent is granted a **cluster-scoped** role. The management and gateway components are scoped more narrowly.
 
 Depending on your use case and installation, you may be able to remove some of the permissions provided in the default config but this must be done with caution on a case by case basis to avoid breaking functionality.
 
 Project namespaces also enforce the Kubernetes Pod Security `baseline` standard by default; see [Pod Security for project namespaces](#pod-security-for-project-namespaces).
 
-The Catalyst Helm chart creates 4 RBAC subjects. The tables below justify each grant so cluster operators can review the blast radius before installing.
+The Catalyst Helm chart creates 4 RBAC subjects, grants a fifth, the OTel metrics collector the agent installs, read on Services in the Dapr namespace, grants the region's Dapr control plane its cluster-wide rules and the Dapr operator its per-namespace ones, and, on an upgrade that takes over existing Dapr CRDs, runs one more hook. The tables below justify each grant so cluster operators can review the blast radius before installing.
 
 #### 1. Agent
 
-> 🗒️ The Catalyst Agent installs a Catalyst distribution of Dapr and thus must satisfy the permissions required by that. Many of the agent permissions are simply to align with Dapr's own RBAC permissions.
+> 🗒️ Kubernetes lets the agent create a Role only when it already holds every rule in it, so the agent must hold what each Role in the charts it installs grants: the Dapr chart's in the Dapr namespace, and one per App ID. What the region's Dapr needs cluster-wide, this chart creates, and the OTel metrics collector needs nothing cluster-wide, so the agent holds nothing on ClusterRoles, ClusterRoleBindings, CRDs, TokenReviews or webhook configurations. The same rule applies to a RoleBinding to a ClusterRole: the agent binds the Dapr operator's per-project ClusterRole in each project namespace (see [Dapr control plane](#6-dapr-control-plane)), which Kubernetes allows only because the agent already holds every rule in it there, so the agent needs no `bind`. A project whose spec has `sharedDapr` false, which the control plane has not created since Dapr 1.14, would run a Dapr of its own whose operator Role lists CRD, finalizer and pod-delete rules the agent does not hold, so the agent cannot install or upgrade one.
 
 The agent's ServiceAccount (`<release>-agent-sa`, e.g. `catalyst-agent-sa`) carries the broadest permissions because it installs charts into, and reconciles resources across, many namespaces (the release namespace, the `global.namespaces` ones, per-project `<prefix>*`, and `default`; by default `cra-agent`, `root-dapr-system` and `shared-{kafka,postgresql,ratelimit-redis}`).
 
 | API group | Resources | Verbs | Why it is required |
 |-----------|-----------|-------|--------------------|
-| `""` | `namespaces` | get, list, watch, create, patch and delete | Reconcile project namespaces. `patch` applies label changes to an existing project namespace, including the Pod Security Admission labels (see [Pod Security for project namespaces](#pod-security-for-project-namespaces)). `create`, `patch` and `delete` are granted only when the agent owns the namespace lifecycle; set `agent.config.project.externally_managed_namespaces: true` to drop them when an external owner pre-provisions namespaces (see [Externally managed namespaces](#externally-managed-namespaces)). `watch` is also needed for no-escalation against the Dapr chart. |
-| `""` | `configmaps`, `secrets`, `services`, `serviceaccounts` | full CRUD | These are created by the Dapr, vcluster, OTel, Kafka, PostgreSQL, Redis, CRA sidecar, component, and namespace charts. The agent also reads image-pull secrets / infra passwords from arbitrary namespaces and syncs pull secrets into project namespaces. Cluster-wide `get`/`list`/`watch` on secrets is also required for no-escalation against `dapr-operator-admin`. |
-| `""` | `pods` | get, list, watch, delete | Helm `--wait` polls pod readiness during install/upgrade (the agent never creates pods directly). `delete` is required for no-escalation against the Dapr chart. |
+| `""` | `namespaces` | get, list, watch, create, patch and delete | Reconcile project namespaces. `patch` applies label changes to an existing project namespace, including the Pod Security Admission labels (see [Pod Security for project namespaces](#pod-security-for-project-namespaces)). `create`, `patch` and `delete` are granted only when the agent owns the namespace lifecycle; set `agent.config.project.externally_managed_namespaces: true` to drop them when an external owner pre-provisions namespaces (see [Externally managed namespaces](#externally-managed-namespaces)). `watch` re-drives a project when its namespace appears. |
+| `""` | `configmaps`, `secrets`, `services`, `serviceaccounts` | full CRUD | These are created by the Dapr, OTel, Kafka, PostgreSQL, Redis, CRA sidecar, component, and namespace charts. The agent also reads image-pull secrets / infra passwords from arbitrary namespaces and syncs pull secrets into project namespaces. Secrets stay cluster-wide because the CRA sidecar chart's Role, and the Dapr operator's per-project ClusterRole the agent binds, grant `get` on them in every project namespace. |
+| `""` | `pods` | get, list, watch | Helm `--wait` polls pod readiness during install/upgrade (the agent never creates or deletes a pod). Root Dapr's scheduler and Sentry Roles grant the same in the Dapr namespace. |
 | `""` | `pods/log` | get | The on-error handler reads pod logs to surface install/upgrade failure details. |
 | metrics.k8s.io | `pods` | get, list | *(only when `agent.config.region_usage.enabled`)* The region CPU-usage collector reads pod metrics from the cluster metrics-server for Catalyst-managed namespaces. |
 | `""` | `namespaces` | patch | *(only when `agent.config.region_usage.enabled`)* Adds the `cra.diagrid.io/managed` label to the agent's own infrastructure namespaces so the collector measures them. |
-| `""` | `persistentvolumeclaims` | get, delete, deletecollection | Teardown of Dapr scheduler/placement StatefulSet PVCs (by label selector) and, on boot, detecting an orphaned `shared-postgresql` data directory so a fresh admin password is never seeded against an existing database. |
-| `""` | `events` | create, patch | Helm emits Kubernetes events during chart operations. |
-| `""` | `services/finalizers` | get, list, watch, create, update | No-escalation against the Dapr chart (`dapr-operator-admin`). |
+| `""` | `persistentvolumeclaims` | get | On boot, detecting an orphaned `shared-postgresql` data directory so a fresh admin password is never seeded against an existing database, or orphaned `diagrid-kafka` volumes (broker 0's claim, by name) so a new Kafka cluster ID is never generated against existing broker data. The agent deletes no PVC. |
+| `""` | `events` | create | No-escalation against the Dapr chart (the `dapr-operator` Role). The agent writes no events itself. |
 | apps | `deployments`, `statefulsets`, `daemonsets` | full CRUD | The actual workloads installed by the Dapr control plane, OTel collectors, Kafka, PostgreSQL, Redis, and CRA sidecar charts. `deployments` also needs `patch` to restart sidecars on trust-bundle rotation. |
 | apps | `replicasets` | get, list, watch | Owned by Deployments; read by Helm `--wait`. |
-| apps | `deployments/finalizers`, `statefulsets/finalizers` | get, list, watch, update | No-escalation against the Dapr chart. |
-| authentication.k8s.io | `tokenreviews` | create | No-escalation against `dapr-sentry`, which validates workload tokens. |
 | autoscaling | `horizontalpodautoscalers` | full CRUD | HPA installed by the CRA sidecar chart. |
 | policy | `poddisruptionbudgets` | full CRUD | PDBs installed by the Dapr chart. |
-| batch | `cronjobs`, `jobs` | full CRUD | The Dapr JWT key-rotation chart. |
 | networking.k8s.io | `networkpolicies` | full CRUD | Per-project egress/ingress policies created by the namespace chart (see [Network Policies (Projects)](#network-policies-projects)). |
-| rbac.authorization.k8s.io | `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings` | full CRUD | Per-sidecar Role/RoleBinding (CRA chart) plus the ClusterRoles/Bindings installed by the Dapr chart and the OTel collectors. |
-| dapr.io | `components`, `configurations`, `subscriptions`, `resiliencies`, `httpendpoints`, `mcpservers`, `workflowaccesspolicies` | full CRUD | Per-project/per-app Dapr resources rendered by the component and resource charts, plus the agent's own bootstrap Configuration. `mcpservers` and `workflowaccesspolicies` are also required for no-escalation against the Dapr chart. |
-| apiextensions.k8s.io | `customresourcedefinitions` | get, create, patch | Helm creates the Dapr CRDs from the Dapr chart's `crds/` directory and the agent server-side applies any drift. `get` and `patch` cannot be limited to named CRDs because `dapr-operator-admin` grants them on every CRD (no-escalation). |
-| admissionregistration.k8s.io | `mutatingwebhookconfigurations` named `dapr-sidecar-injector` | get, patch, delete | The agent installs Dapr with the sidecar injector disabled. `patch` is required for no-escalation against the `dapr-injector` ClusterRole; `get` and `delete` let Helm remove a copy left by an older release. |
-| discovery.k8s.io | `endpointslices` | get | Reads the `kubernetes` service EndpointSlice in `default` to build NetworkPolicy rules that allow access to the API server. |
-| agents.x-k8s.io | `sandboxes` | full CRUD | The upstream `kubernetes-sigs/agent-sandbox` CRs the gVisor sandbox provider materializes per project. |
-| node.k8s.io | `runtimeclasses` | get | The gVisor sandbox provider's preflight check verifies the configured RuntimeClass is registered before creating any Sandbox. `get` only, read once at boot. |
-| coordination.k8s.io | `leases` | full CRUD | Leader election for the agent itself. |
+| rbac.authorization.k8s.io | `roles`, `rolebindings` | full CRUD | Per-sidecar Role/RoleBinding (CRA chart), the Dapr chart's Roles in the Dapr namespace, the OTel metrics collector's Role (pods) and the JWT key-rotation chart's Role, with their bindings, and the RoleBinding in each project namespace that binds the Dapr operator to `catalyst-dapr-operator-project-<release namespace>`. Nothing on `clusterroles` or `clusterrolebindings`: this chart creates the cluster-wide grants of the Dapr control plane (see [Dapr control plane](#6-dapr-control-plane)), and the collector has none (see [OTel metrics collector](#4-otel-metrics-collector)). |
+| dapr.io | `components`, `configurations`, `subscriptions`, `resiliencies`, `httpendpoints`, `mcpservers`, `workflowaccesspolicies` | full CRUD | Per-project/per-app Dapr resources rendered by the component and resource charts, plus the agent's own bootstrap Configuration. `mcpservers` and `workflowaccesspolicies` are written the same way. |
+| agents.x-k8s.io | `sandboxes` | full CRUD | *(only when `agent.config.sandbox.enabled`)* The upstream `kubernetes-sigs/agent-sandbox` CRs the gVisor sandbox provider materializes per project. |
+| node.k8s.io | `runtimeclasses` | get | *(only when `agent.config.sandbox.enabled`)* The gVisor sandbox provider's preflight check verifies the configured RuntimeClass is registered before creating any Sandbox. `get` only, read once at boot. |
+| coordination.k8s.io | `leases` | get, list, watch, create, update, delete | The agent's own leases (partition membership, infra-install locks, the release-availability publisher). Cluster-wide for no-escalation: the CRA chart grants leases in every project namespace and the Dapr chart in the Dapr namespace. |
+
+The agent also holds a Role, bound to its ServiceAccount, in each of these namespaces:
+
+| Namespace | API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-----------|-------|--------------------|
+| release namespace | `""` | `limitranges` | get, list | At boot the agent warns when a LimitRange caps its own CPU. |
+| `global.namespaces.dapr` | `""` | `limitranges` | get, list | At boot the agent warns when a LimitRange caps the CPU of root Dapr. |
+| `global.namespaces.dapr` | batch | `cronjobs`, `jobs` | full CRUD | The Dapr JWT key-rotation chart. The chart pre-creates this namespace so the Role can be applied. |
+| `default` | discovery.k8s.io | `endpointslices` named `kubernetes` | get | Reads the `kubernetes` service EndpointSlice to build NetworkPolicy rules that allow access to the API server. |
+| `argocd` | argoproj.io | `applications` | get, list, watch | *(only when `agent.config.host.dedicated_region`)* Reports what the region's Argo CD delivered. |
 
 #### 2. Management Service
 
-The management service watches resources across all project namespaces, so its role is cluster-scoped, but it is almost entirely read-only.
-
-| API group | Resources | Verbs | Why it is required |
-|-----------|-----------|-------|--------------------|
-| `""` | `configmaps` | get, list, watch, patch | Informer cache (list/watch) plus `patch` to write external-resource-sync (xrs) ACK annotations and `get` region details. |
-| `""` | `secrets` | get, list, watch, create, update, delete | Informer cache plus CRUD on the per-project / per-App-ID API token secrets it manages. |
-| `""` | `namespaces` | get, list | Look up the namespace backing a given project. |
-| coordination.k8s.io | `leases` | get, create, update | Leader election. |
-| dapr.io | `components` | get, list, watch | Component lookup and Kafka topology resolution. |
-| dapr.io | `configurations` | get, list, watch | Read-only Configuration lookup. |
-
-#### 3. Gateway Control Plane
-
-The gateway control plane needs only a narrow cluster-wide read for service discovery; everything it writes is confined to the release namespace.
+The management service reads resources in every project namespace, so most of its role is cluster-scoped, but it is almost entirely read-only. It lists and watches ConfigMaps and Secrets only in the project namespaces. Diagrid Cloud tells it which namespace each project runs in, so a namespace's name and labels play no part. Only if Diagrid Cloud does not, it watches the cluster's namespaces and takes those labelled `cra.diagrid.io/project-namespace=true` or `cra.diagrid.io/project-id`, or named with `global.namespaces.projectPrefix`. What it uses only in its own namespace is granted there alone.
 
 **`ClusterRole` + `ClusterRoleBinding` (cluster-wide):**
 
 | API group | Resources | Verbs | Why it is required |
 |-----------|-----------|-------|--------------------|
-| discovery.k8s.io | `endpointslices` | get, list, watch | Discover backend endpoints to route traffic to. |
-| `""` | `services` | get, list, watch | Resolve the Services those endpoints belong to. |
+| `""` | `configmaps` | get, list, watch, patch | Informer cache (list/watch) plus `patch` to write external-resource-sync (xrs) ACK annotations and `get` region details. |
+| `""` | `secrets` | get, list, watch, create, update, delete | Informer cache plus CRUD on the per-project / per-App-ID API token secrets it manages. |
+| `""` | `namespaces` | get, list, watch | Look up the namespace backing a given project. `list` and `watch` across the cluster are used only when Diagrid Cloud does not name the project namespaces: to find them, and to tell the project name resolver when one is deleted. |
+| dapr.io | `components` | get, list | Component lookup by name and label, and Kafka topology resolution. |
+| discovery.k8s.io | `endpointslices` | list | Count an App ID's ready sidecar pods, so the workflow worker pre-check only runs when there is exactly one. |
+
+**`Role` + `RoleBinding` (release namespace only):**
+
+| API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-------|--------------------|
+| coordination.k8s.io | `leases` | get, create, update | Leader election for the graph processing job. |
+| dapr.io | `configurations` | get | *(only when `global.waitForDaprConfig.enabled`, the default)* The `wait-for-dapr-config` init container blocks startup until the agent has created management's Configuration CR. |
+
+#### 3. Gateway Control Plane
+
+The gateway control plane needs only narrow reads for service discovery; everything it writes is confined to the release namespace. It watches the cluster's namespaces to find the project namespaces, those labelled `cra.diagrid.io/project-namespace=true` or `cra.diagrid.io/project-id`, or named with `global.namespaces.projectPrefix`, and reads Services and EndpointSlices only in those.
+
+**`ClusterRole` + `ClusterRoleBinding` (cluster-wide):**
+
+| API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-------|--------------------|
+| discovery.k8s.io | `endpointslices` | get, list, watch | Discover backend endpoints to route traffic to, in project namespaces. |
+| `""` | `services` | get, list, watch | Find the App IDs' sidecar Services, in project namespaces. |
+| `""` | `namespaces` | get, list, watch | Find the project namespaces, and notice when one is created or deleted. |
 
 **`Role` + `RoleBinding` (release namespace only):**
 
@@ -156,23 +168,135 @@ The gateway control plane needs only a narrow cluster-wide read for service disc
 | `""` | `configmaps` | get, list, watch, create, update, patch | Persist the `controlplane-cache` ConfigMap (Region/Certificate specs) so the leader can recover to a last-known-good state during a controlplane outage. |
 | dapr.io | `configurations` | get | *(only when `global.waitForDaprConfig.enabled`, the default)* The `wait-for-dapr-config` init container blocks startup until the agent has created the Configuration CR referenced by the pod's `dapr.io/config` annotation. A second, equivalent `Role`/`RoleBinding` is created for the **gateway envoy** ServiceAccount for the same init container. |
 
-#### 4. Cleanup hook (optional)
+#### 4. OTel metrics collector
 
-When `cleanup.enabled` is `true` (the default), `helm uninstall` runs a `post-delete` Job that tears down everything the agent provisioned at runtime: Dapr/OTel Helm releases, the Dapr namespace, and any `cra.diagrid.io/project-namespace=true` namespaces. Its RBAC objects carry `helm.sh/hook-delete-policy: hook-succeeded,hook-failed`, so they exist only for the duration of the uninstall and are then removed.
+The agent installs the metrics collector at runtime as the `catalyst-otel-metrics-collector` Helm release in the release namespace, with a ServiceAccount of the same name. The collector holds no cluster-wide grant. It finds the sidecars to scrape by asking the agent, which serves them as Prometheus HTTP service discovery on its metrics port, and lists only this region's sidecars. For the Dapr control plane it scrapes, this chart creates a `Role` and `RoleBinding` named `catalyst-otel-metrics-collector-<release namespace>` in the Dapr namespace at install time, when `agent.config.otel.enabled` is `true` (the default).
+
+**`Role` + `RoleBinding` (Dapr namespace only, created by this chart):**
 
 | API group | Resources | Verbs | Why it is required |
 |-----------|-----------|-------|--------------------|
-| `""` | `namespaces` | get, list, delete | Delete the Dapr namespace and Catalyst-created project namespaces. |
-| `""` | `secrets`, `services`, `configmaps`, `serviceaccounts`, `persistentvolumeclaims` | get, list, delete, update | Remove leftover resources from uninstalled releases. |
-| apps | `deployments`, `statefulsets`, `replicasets`, `daemonsets` | get, list, delete | Remove provisioned workloads. |
-| batch | `jobs`, `cronjobs` | get, list, delete | Remove provisioned batch workloads. |
-| policy | `poddisruptionbudgets` | get, list, delete | Remove PDBs left by the Dapr chart. |
-| apiextensions.k8s.io | `customresourcedefinitions` | get, list, delete | Remove Dapr CRDs. |
-| rbac.authorization.k8s.io | `clusterroles`, `clusterrolebindings`, `roles`, `rolebindings` | get, list, delete | Remove RBAC objects created by provisioned charts. |
-| admissionregistration.k8s.io | `mutatingwebhookconfigurations`, `validatingwebhookconfigurations` | get, list, delete | Remove the Dapr sidecar-injector webhook. |
-| dapr.io | `*` | get, list, delete | Remove all Dapr custom resources. |
+| `""` | `services` | get, list, watch | Discover the region's Dapr control plane Services to scrape. |
 
-Set `cleanup.enabled: false` to skip this hook (and its RBAC) entirely. Note this also leaves the `region` resource intact for re-installation, as described under [Uninstall](#uninstall).
+**`Role` + `RoleBinding` (release namespace only, created by the agent):**
+
+| API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-------|--------------------|
+| `""` | `pods` | get, list, watch | Discover the gateway Envoy pods to scrape. |
+
+**Upgrading from an earlier chart version.** An earlier chart created a `ClusterRole` and `ClusterRoleBinding` named `catalyst-otel-metrics-collector-services-<release namespace>`, and an earlier collector release its own pair named `catalyst-otel-metrics-collector-<release namespace>`. On upgrade, this chart deletes the first pair and creates the Dapr namespace `Role`. The second pair, if an install still has it, is left behind and is deleted by hand (see "ClusterRoles an earlier agent left behind" under [Dapr CRDs and cluster roles](#dapr-crds-and-cluster-roles)). Between this chart's upgrade and the new agent's, roughly one agent restart, the running collector still discovers sidecars through the Kubernetes API but may no longer list Services. It keeps scraping the sidecars it already knew, and a sidecar created in that window is scraped once the new collector configuration is in place.
+
+**Rolling back.** A `helm rollback` of this chart to an earlier version recreates the `ClusterRole` and binding straight away, and the rolled-back agent re-applies the earlier collector configuration, so the collector lists Services again.
+
+#### 5. Cleanup hook (optional)
+
+When `cleanup.enabled` is `true` (the default), `helm uninstall` runs a `post-delete` Job that tears down what the agent provisioned at runtime:
+
+- It uninstalls the `dapr` and `dapr-ext` Helm releases from the Dapr namespace and the `catalyst-otel-logs-collector` and `catalyst-otel-metrics-collector` releases from the release namespace. Helm deletes what each release rendered. The OTel metrics collector's Role and binding in the Dapr namespace belong to this chart, so `helm uninstall` deletes them with it.
+- It then deletes the Dapr control plane's ClusterRoles and bindings, `catalyst-dapr-<service>-<release namespace>`, the operator's per-project ClusterRole among them. They carry `helm.sh/resource-policy: keep` so that a rollback does not take them from a running Dapr, which means `helm uninstall` leaves them too. The operator's Role and binding in the Dapr namespace, `catalyst-dapr-operator-config-<release namespace>`, go with that namespace, or are deleted by the hook when it keeps the namespace.
+- It removes this release's ownership metadata (the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations and the `app.kubernetes.io/managed-by` label) from the Dapr CRDs this release still owns. A later install then adopts them whatever its release name, and an agent from before this chart owned them can upgrade them again. A CRD another owner has is left as it is.
+- It deletes the `region-details` ConfigMap from the release namespace.
+- It deletes the Dapr namespace when it is the default, `root-dapr-system`. A Dapr namespace you chose is kept; the hook uninstalls the `jwt-key-rotation` release from it and deletes the operator's Role and binding, the `dapr-trust-bundle` Secret and ConfigMap, the `catalyst-trusted-ca` ConfigMap and the scheduler's `dapr-scheduler-data-dir-dapr-scheduler-server-*` PersistentVolumeClaims.
+- It deletes every namespace labelled `cra.diagrid.io/project-namespace=true`.
+
+It does not delete the Dapr CRDs. This chart owns them with `helm.sh/resource-policy: keep`, so they stay on the cluster after uninstall: deleting a CRD deletes every resource of its kind. The hook deletes no webhook configurations either: the agent installs Dapr with the sidecar injector disabled.
+
+Its RBAC objects carry `helm.sh/hook-delete-policy: hook-succeeded,hook-failed`, so they exist only for the duration of the uninstall and are then removed.
+
+| API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-------|--------------------|
+| `""` | `namespaces` | get, list, delete | Delete the Dapr namespace and Catalyst-created project namespaces. Deleting a namespace deletes what it holds, with no further permission. |
+| `""` | `secrets`, `services`, `configmaps`, `serviceaccounts`, `persistentvolumeclaims` | get, list, delete, update | Helm reads, updates and deletes its release records (Secrets) while uninstalling, and deletes the releases' Services, ConfigMaps, Secrets and ServiceAccounts. The hook also deletes `region-details`, the trust bundle, the trusted CA and the scheduler's PersistentVolumeClaims. |
+| apps | `deployments`, `statefulsets`, `daemonsets` | get, list, delete | Uninstall the Dapr control plane and the OTel collectors. Their ReplicaSets and Pods are removed by Kubernetes garbage collection, not by the hook. |
+| batch | `jobs`, `cronjobs` | get, list, delete | Uninstall the `jwt-key-rotation` release. |
+| policy | `poddisruptionbudgets` | get, list, delete | Uninstall the PDBs in the Dapr release. |
+| rbac.authorization.k8s.io | `clusterroles`, `clusterrolebindings`, `roles`, `rolebindings` | get, list, delete | Uninstall the RBAC objects in the Dapr, OTel collector and `jwt-key-rotation` releases, and delete this chart's Dapr ClusterRoles and bindings. |
+| dapr.io | `*` | get, list, delete | Uninstall the Dapr `Configuration` in the Dapr release. |
+| apiextensions.k8s.io | `customresourcedefinitions`, only the Dapr CRDs this chart may own (`resourceNames`) | get, patch | Remove this release's ownership metadata from them. Never delete. Not rendered with `dapr.crds.enabled: false`. |
+
+Set `cleanup.enabled: false` to skip this hook (and its RBAC) entirely. Note this also leaves the `region` resource intact for re-installation, as described under [Uninstall](#uninstall). It also leaves the Dapr ClusterRoles and bindings, and the Dapr CRDs still marked as this release's. Reinstalling under the same release name and namespace takes them back. Under any other release name the install fails, naming the object, until you remove that metadata from it: for a CRD as described in [Rolling back](#rolling-back-to-a-chart-from-before-this), for a ClusterRole or binding by deleting it.
+
+#### 6. Dapr control plane
+
+The agent installs the region's Dapr control plane into `global.namespaces.dapr` with the Dapr chart's cluster RBAC turned off, so the chart grants the Dapr operator, scheduler and Sentry their cluster-wide rules instead. Each gets a ClusterRole and a ClusterRoleBinding named `catalyst-dapr-<service>-<release namespace>`, bound to the ServiceAccount the Dapr chart creates in the Dapr namespace (`dapr-operator`, `dapr-scheduler`, `dapr-sentry`). The names carry the release namespace so that two regions in one cluster, or an open-source Dapr beside them, never share one. The rules are the ones the Dapr chart itself renders for the way Catalyst runs Dapr: sidecar injector, conversion webhook, service reconciler and watchdog off. The Dapr chart keeps its namespaced Roles in the Dapr namespace. This chart's ClusterRoles and bindings carry `helm.sh/resource-policy: keep` and Argo CD's `Prune=false`, so a rollback never takes them from a running Dapr (see [Rolling back](#rolling-back-to-a-chart-from-before-this)); the [cleanup hook](#5-cleanup-hook-optional) deletes them on uninstall.
+
+| Service | API group | Resources | Verbs | Why it is required |
+|---------|-----------|-----------|-------|--------------------|
+| operator | dapr.io | `components`, `configurations`, `subscriptions`, `resiliencies`, `httpendpoints`, `mcpservers`, `workflowaccesspolicies` | get, list, watch | Serves every project's Dapr resources to its sidecars. |
+| operator | `""` | `secrets` | get, list, watch | Resolves the Secrets that components reference. |
+| operator | `""`, apps | `pods`, `services`, `services/finalizers`, `deployments`, `deployments/finalizers`, `statefulsets`, `statefulsets/finalizers` | get, list, watch | Reads the workloads and Services the Dapr resources apply to. |
+| scheduler | `""` | `namespaces` | get, list, watch | Watches namespaces, to drop the jobs of one that is deleted. |
+| Sentry | authentication.k8s.io | `tokenreviews` | create | Validates the ServiceAccount token a sidecar presents for its certificate. |
+| Sentry | `""`, dapr.io | `pods`, `configurations` | get, list, watch | Reads the pod and the Dapr Configuration behind a certificate request. |
+
+**The operator's per-namespace grants.** The Catalyst operator, which the region runs in the Dapr fork's place in the same `dapr-operator` Deployment and ServiceAccount (see [Dapr operator](#dapr-operator)), reads only through these. The cluster-wide operator ClusterRole above stays bound beside them, so a region can go back to the fork's operator with a values change; it is removed once the Catalyst operator has run in production. They carry the same `keep` and `Prune=false`.
+
+- A ClusterRole named `catalyst-dapr-operator-project-<release namespace>`, which no ClusterRoleBinding binds. The agent binds it in each project namespace with a RoleBinding of the same name, in the namespace's own release, for agent-owned and [externally managed](#externally-managed-namespaces) namespaces alike. An existing project namespace gets it on the agent's next reconcile after an upgrade, and it goes with the project. The agent may create the binding because it holds every rule in the ClusterRole, so it needs no `bind`.
+- A Role and RoleBinding named `catalyst-dapr-operator-config-<release namespace>` in the Dapr namespace. The Dapr chart's own `dapr-operator` Role does not grant it outside a namespaced install. The chart pre-creates the Dapr namespace, so it exists when these are applied.
+
+| Where | API group | Resources | Verbs | Why it is required |
+|-------|-----------|-----------|-------|--------------------|
+| each project namespace | dapr.io | `components`, `configurations`, `subscriptions`, `resiliencies`, `httpendpoints`, `mcpservers`, `workflowaccesspolicies` | get, list, watch | Serves the project's Dapr resources to its sidecars. |
+| each project namespace | `""` | `pods` | get, list, watch | The Configuration handler lists the caller's pods. |
+| each project namespace | `""` | `secrets` | get | *(unless `agent.config.internal_dapr.operator.read_secrets` is `false`)* Resolves the Secrets a component references, read directly by name. With `false` the ClusterRole has no `secrets` rule. |
+| Dapr namespace | dapr.io | `configurations` named `daprsystem` | get | The Dapr system Configuration the operator loads at start. |
+
+#### 7. Dapr CRD adoption hook
+
+Runs only on an install or upgrade that finds Dapr CRDs carrying no owner, which is every region installed before the chart owned them; see [Dapr CRDs and cluster roles](#dapr-crds-and-cluster-roles). A `pre-install`/`pre-upgrade` Job with its own ServiceAccount, `<release>-dapr-crds-adoption`, and a ClusterRole and binding named `catalyst-dapr-crds-adoption-<release namespace>`. All of them carry `helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded`, so they are gone once it succeeds.
+
+| API group | Resources | Verbs | Why it is required |
+|-----------|-----------|-------|--------------------|
+| apiextensions.k8s.io | `customresourcedefinitions`, only the ones it adopts (`resourceNames`) | get, patch | Applies the chart's version of each CRD and marks it as this release's. |
+
+### Dapr CRDs and cluster roles
+
+What the region's Dapr needs cluster-wide is created by this chart, so an administrator's `helm install` creates it once and the agent never has to: the Dapr CRDs, in the `dapr.io` and `dapr.diagrid.io` groups (`templates/dapr/crds.yaml`) and the Dapr control plane's ClusterRoles and bindings (`templates/dapr/rbac.yaml`, see [Dapr control plane](#6-dapr-control-plane)). The agent installs the Dapr chart with `global.rbac.skipClusterRBAC` and without its `crds/` directory, so that release holds nothing cluster-scoped.
+
+The `dapr.io` CRDs are every one the Dapr fork ships, for the Dapr version this chart's agent installs; `make dapr-sync` copies them into `files/dapr-crds/`. The `dapr.diagrid.io` CRDs are the same seven kinds in Catalyst's own API group, which `make dapr-sync` generates from them into `files/dapr-diagrid-crds/`. Each serves one version, the one the Catalyst operator reads (`v2alpha1` for Subscriptions), so none needs a conversion webhook. The agent writes every Catalyst Dapr resource to both groups. `make dapr-check` fails if either set drifts. They carry `helm.sh/resource-policy: keep` and Argo CD's `Prune=false,Delete=false`: deleting a CRD deletes every resource of its kind, so neither `helm uninstall` nor turning them off deletes one. A conversion webhook `clientConfig` already in the cluster is kept on upgrade, as a Dapr operator that serves the webhook writes its own there.
+
+`agent.config.internal_dapr.prefer_diagrid_api_group` (default `false`) decides what the Catalyst operator and Management read: with `false` only `dapr.io`, with `true` both groups, preferring the `dapr.diagrid.io` copy when a name exists in both. The agent writes both groups either way, so turning it off again, or rolling back, is safe.
+
+`agent.config.internal_dapr.disable_dapr_io_api_group` (default `false`) runs the region without the `dapr.io` group, so it can share a cluster with an open-source Dapr, which owns the `dapr.io` CRDs. The chart renders only the `dapr.diagrid.io` CRDs and never looks at a `dapr.io` one. The agent writes the Catalyst Dapr resources only to `dapr.diagrid.io`, and the Catalyst operator, Management and root Dapr's Sentry read only there. Root Dapr gets no `daprsystem` Configuration. The setting overrides `prefer_diagrid_api_group`, and it needs the Catalyst operator (`agent.config.internal_dapr.operator.catalyst_operator`). Set it when the region is first installed: the agent records it, and refuses to start if it changes afterwards.
+
+**Exactly one owner.** Each Dapr CRD in the cluster must have one owner, and that owner must ship the version of this chart's Dapr:
+
+- Nothing else owns them, as in a cluster of its own: leave the defaults, and the chart owns all of them.
+- Something else owns some of them: name those in `dapr.crds.exclude`, and the chart owns the rest. The self-hosted control plane's `infrastructure` chart (its `dapr-crds` dependency) ships all but `workflowaccesspolicies.dapr.io`, so a data plane in its cluster lists the other six, as the self-hosted profiles do.
+- An open-source Dapr owns the `dapr.io` CRDs: name all seven in `dapr.crds.exclude`, and the chart still owns the `dapr.diagrid.io` ones.
+- Something else owns all of them, both groups, such as an administrator who applies them separately (for example `kubectl apply -f files/dapr-crds/ -f files/dapr-diagrid-crds/` from this chart): set `dapr.crds.enabled: false`. The agent writes to both groups, so the `dapr.diagrid.io` CRDs must exist too.
+- Two or more regions in one cluster: one region owns the CRDs and every other one sets `dapr.crds.enabled: false`, whichever of them is installed or upgraded first. A new region that left it on would take over the CRDs an older region's agent still manages, and the other region's next upgrade would fail.
+
+An install or upgrade fails, and names the CRD, if another Helm release or an Argo CD application owns a Dapr CRD that neither setting leaves to it, rather than taking it over. It also fails if `dapr.crds.exclude` names a CRD this chart does not ship. `helm template`, and so Argo CD and other GitOps tools, cannot look at the cluster: there the two settings alone decide what the render contains.
+
+**Upgrading a region installed before this.** Its Dapr CRDs exist and carry no owner: the agent installed them from the Dapr chart's `crds/` directory and then applied each Dapr version's. Helm refuses to adopt an object without its ownership metadata, and checks that before any `pre-upgrade` hook runs, so the first upgrade leaves them out of the release and the [adoption hook](#7-dapr-crd-adoption-hook) applies this chart's version of each and marks it as this release's. The next upgrade takes them into the release, and from then on Helm upgrades them with the chart. Nothing waits between the two: the first upgrade already brings the CRDs to the new Dapr version before the new agent starts.
+
+The ClusterRoles need no such step. The first upgrade creates them under their own names before the agent rolls; the new agent then upgrades its Dapr release without cluster RBAC. Each Dapr service holds both sets in between, never neither.
+
+**ClusterRoles an earlier agent left behind.** The agent may not delete a ClusterRole, so when its Dapr release no longer renders the Dapr chart's own (`dapr-operator-admin`, `dapr-injector`, `dapr-placement`, `dapr-scheduler`, `dapr-sentry`, or `dapr-scheduler` and `dapr-sentry-<Dapr namespace>`, depending on the agent that installed them), Helm logs that it could not delete them and carries on. The same happens to `catalyst-otel-metrics-collector-<release namespace>`, which the OTel metrics collector's release rendered before this chart created that grant. They grant the Dapr control plane and the collector what this chart's grant them, or more, and nothing needs them. Delete them, with their bindings, once this chart is upgraded and the agent has upgraded both releases:
+
+```bash
+kubectl get clusterroles,clusterrolebindings -o json | jq -r --arg dapr root-dapr-system --arg region cra-agent '
+  .items[] | .metadata as $m
+  | select(($m.annotations["meta.helm.sh/release-name"] == "dapr" and $m.annotations["meta.helm.sh/release-namespace"] == $dapr)
+        or ($m.annotations["meta.helm.sh/release-name"] == "catalyst-otel-metrics-collector" and $m.annotations["meta.helm.sh/release-namespace"] == $region))
+  | "\(.kind | ascii_downcase)/\($m.name)"' | xargs -r kubectl delete
+```
+
+with `dapr` set to `global.namespaces.dapr` and `region` to the release namespace. An agent from before this chart could delete them itself, so a region whose agent upgraded both releases before this chart's upgrade has none.
+
+#### Rolling back to a chart from before this
+
+**The ClusterRoles stay.** They carry `helm.sh/resource-policy: keep` and Argo CD's `Prune=false`, so neither `helm rollback` nor an Argo CD sync to an earlier revision deletes them. After that sync Argo CD reports the application OutOfSync, with the ClusterRoles and bindings marked as requiring pruning, until it is synced forward again: that is expected, the rollback has not failed, and pruning them by hand takes the cluster-wide rules from the running Dapr. The Dapr services keep their cluster-wide rules throughout, and when the rolled-back agent next upgrades its Dapr release it renders the Dapr chart's own beside them. A later upgrade to this chart takes them back. An uninstall with a chart from before this does not know them and leaves them; delete `catalyst-dapr-operator-<release namespace>`, `catalyst-dapr-scheduler-<release namespace>` and `catalyst-dapr-sentry-<release namespace>` (each a ClusterRole and a ClusterRoleBinding) by hand. The same holds for the operator's per-namespace grants after a rollback to a chart from before them: delete the ClusterRole `catalyst-dapr-operator-project-<release namespace>`, and the Role and RoleBinding `catalyst-dapr-operator-config-<release namespace>` in a Dapr namespace the uninstall keeps.
+
+**The CRDs need a hand when the Dapr version changed one.** They stay, still marked as this release's, and an agent from before this refuses to change a CRD that carries Helm's ownership metadata when its schema differs from the agent's own Dapr version. Rolling back across a Dapr version that changed a CRD therefore leaves that agent failing to install Dapr; the Dapr already running keeps running. Remove the metadata from each CRD the agent names in its error:
+
+```bash
+kubectl annotate crd <name> meta.helm.sh/release-name- meta.helm.sh/release-namespace-
+kubectl label crd <name> app.kubernetes.io/managed-by-
+```
+
+The agent then applies its own version on its next attempt. The next upgrade to this chart finds the CRD carrying no owner and adopts it again, through the [adoption hook](#7-dapr-crd-adoption-hook). The CRDs need none of this in a cluster where Argo CD deploys this chart: a render there carries no Helm ownership metadata.
 
 ### Installing into other namespaces
 
@@ -205,14 +329,14 @@ helm install catalyst oci://public.ecr.aws/diagrid/catalyst \
      --set join_token="${JOIN_TOKEN}"
 ```
 
-Projects still get a namespace each, named `<projectPrefix><project-uid>`. `global.sentry.endpoint` and `piko.publicToken.url` follow `global.namespaces.dapr` unless you set them to something other than their default. The agent, management, the sidecars, the network policies and the cleanup hook all read the same values, so nothing else needs changing.
+Each project still gets its own namespace, named `<projectPrefix><project-uid>` unless the project picks a different name (see [Creating a project namespace](#creating-a-project-namespace)). `global.sentry.endpoint` and `piko.publicToken.url` follow `global.namespaces.dapr` unless you set them to something other than their default. The agent, management, the sidecars, the network policies and the cleanup hook all read the same values, so nothing else needs changing.
 
 The chart refuses to install when:
 
 - `global.namespaces.projectPrefix` does not start with a lowercase letter, end with `-`, or fit in 34 characters, or starts with `kube-`
 - any of the other namespaces starts with `prj-` or with `global.namespaces.projectPrefix`, which are reserved for project namespaces
 - any of the namespaces is the self-hosted control plane's (`global.control_plane_namespace`) or `kube-system`, or one of the `global.namespaces` values is `default`
-- the release name is one the agent uses for a release it installs into the release namespace: `dapr`, `dapr-ext` or `jwt-key-rotation` when Dapr shares it, and `shared-postgresql`, `shared-kafka`, `shared-ratelimit-redis` or `shared-ratelimit-rls` when that backend does
+- the release name is one the agent uses for a release it installs into the release namespace: `dapr`, `dapr-ext` or `jwt-key-rotation` when Dapr shares it, and `shared-postgresql`, `diagrid-kafka`, `shared-kafka` (the Kafka an older agent installed), `shared-ratelimit-redis` or `shared-ratelimit-rls` when that backend does
 
 Some things to know before you choose:
 
@@ -220,8 +344,8 @@ Some things to know before you choose:
 - **Upgrading needs no changes.** Every default is the name Catalyst used before, so an existing region keeps its namespaces and identities after an upgrade. The upgrade does change a few things: the agent and management configs now name the default namespaces, which restarts both; the gateway gains two identity settings and restarts; and with `networkPolicies.enabled` it adds `allow-egress-postgres`. Leave `global.namespaces` alone on an installed region.
 - **Choose them once.** The release and Dapr namespaces are part of the identities of the agent, management, the gateway and Sentry, and of every project's network policies. The data backends keep their data in their namespace. Moving an installed region to other namespaces is a reinstall, and the [uninstall warning](#uninstall) applies. The agent refuses to start with a `global.namespaces.dapr` other than the one the region was installed with, rather than cut every project off from Dapr.
 - **Private regions only.** Diagrid Cloud accepts a region's services from namespaces other than `cra-agent` and `root-dapr-system` only in a private region.
-- **A shared namespace shares its network policies.** With `networkPolicies.enabled`, Dapr in the release namespace runs under the release namespace's policies, which allow egress to the internet but not to private ranges. Dapr in a namespace of its own has no internet egress. Projects still reach only the pods they need there: Dapr's, the data backends, management, Piko and the MCP bridge. In the other direction, a project admits Dapr's pods from Dapr's namespace and, from the release namespace, every pod except Dapr and the data backends. So keep the release namespace for Catalyst: another workload there can reach project workloads.
-- **Uninstalling.** The [cleanup hook](#4-cleanup-hook-optional) deletes the Dapr namespace only when it is the default, `root-dapr-system`. A Dapr namespace you chose may have existed before Catalyst or hold other workloads, so the hook removes Dapr's releases and its trust bundle and CA from it and leaves the namespace. It never deletes the data backends.
+- **A shared namespace shares its network policies.** With `networkPolicies.enabled`, Dapr in the release namespace runs under the release namespace's policies, which allow egress to the internet but not to private ranges. Dapr in a namespace of its own has no internet egress, except Sentry, which reaches the control plane. Projects still reach only the pods they need there: Dapr's, the data backends, management, Piko and the MCP bridge. In the other direction, a project admits Dapr's pods from Dapr's namespace and, from the release namespace, every pod except Dapr and the data backends. So keep the release namespace for Catalyst: another workload there can reach project workloads.
+- **Uninstalling.** The [cleanup hook](#5-cleanup-hook-optional) deletes the Dapr namespace only when it is the default, `root-dapr-system`. A Dapr namespace you chose may have existed before Catalyst or hold other workloads, so the hook removes Dapr's releases and its trust bundle and CA from it and leaves the namespace. It never deletes the data backends.
 - **A self-hosted control plane in another namespace.** The settings above are the data plane's own. If your self-hosted control plane is not in `controlplane`, set `global.control_plane_namespace` and `global.sentry.remote_namespace` to its namespace.
 - **Other values that name a namespace.** `existing_secret_namespace` defaults to the release namespace. `image_pull_secret_namespace` has no default: set it to the namespace that holds the secret, usually the release namespace. Check any value you set to `cra-agent` explicitly. Pass `--agent-namespace` and `--root-dapr-namespace` to `diagrid diagnose`; the install notes print the command.
 - **Deprecated keys.** `global.sentry.namespace` and `cleanup.namespaces.dapr` used to name the Dapr namespace. Left empty or at `root-dapr-system`, their old default, they follow `global.namespaces.dapr`; any other value must equal it, or the install fails.
@@ -240,14 +364,15 @@ agent:
 #### What changes
 
 - The agent can only `get`, `list` and `watch` namespaces. It loses `create`, `delete` and `patch`. One exception: if `agent.config.region_usage.enabled` is `true`, the agent keeps `patch` so it can add the `cra.diagrid.io/managed` label to its infrastructure namespaces. It never gets `create` or `delete`.
-- The Helm release the agent installs for each project no longer includes the project namespace. The agent puts its network policies and image-pull secret into a namespace that must already exist. It doesn't label that namespace, and doesn't delete it when the project is deleted.
-- `agent.config.project.pod_security_enforce_level` does nothing, because the agent doesn't label project namespaces.
+- The Helm release the agent installs for each project no longer includes the project namespace. The agent puts its network policies, image-pull secret and the Dapr operator's RoleBinding into a namespace that must already exist. It doesn't label that namespace, and doesn't delete it when the project is deleted.
+- `agent.config.project.pod_security_enforce_level` no longer labels any namespace, because the agent doesn't label project namespaces. It only sets the Pod Security level in the namespace manifest that `diagrid project get` and the console give you.
+- A project can pick its own namespace name. See [Creating a project namespace](#creating-a-project-namespace).
 
 #### What stays the same
 
-This setting only affects namespaces. Every other permission in the [agent ClusterRole](#1-agent) stays as it is, across the whole cluster: the agent still installs Dapr with its CRDs and webhooks, and still writes secrets, config maps, workloads and network policies in the namespaces below. So this setting does not keep tenants apart.
+This setting only affects namespaces. Every other permission in the [agent ClusterRole](#1-agent) stays as it is, across the whole cluster: the agent still installs Dapr, and still writes secrets, config maps, workloads and network policies in the namespaces below. So this setting does not keep tenants apart.
 
-The [cleanup hook](#4-cleanup-hook-optional) runs as its own ServiceAccount, and that one can delete namespaces. On `helm uninstall` it deletes the Dapr namespace (`global.namespaces.dapr`, `root-dapr-system` by default, unless that is the release namespace) and every namespace labelled `cra.diagrid.io/project-namespace=true`, including the ones you created. If only the namespace owner should delete them, set `cleanup.enabled: false`.
+The [cleanup hook](#5-cleanup-hook-optional) runs as its own ServiceAccount, and that one can delete namespaces. On `helm uninstall` it deletes the Dapr namespace (`global.namespaces.dapr`, `root-dapr-system` by default, unless that is the release namespace) and every namespace labelled `cra.diagrid.io/project-namespace=true`, including the ones you created. If only the namespace owner should delete them, set `cleanup.enabled: false`.
 
 #### Namespaces to create
 
@@ -260,7 +385,7 @@ All of them follow your install, the project namespaces through `global.namespac
 | `global.namespaces.postgresql` (`shared-postgresql`) | `global.postgresql.create` is `true` and `global.postgresql.disabled` is `false` (the default). |
 | `global.namespaces.kafka` (`shared-kafka`) | `global.kafka.create` is `true` and `global.kafka.disabled` is `false`. |
 | `global.namespaces.redis` (`shared-ratelimit-redis`) | `global.redis.create` is `true` and `global.redis.disabled` is `false`. It also holds the regional rate-limit service. |
-| `<prefix><project-uid>`, `<prefix>` being `global.namespaces.projectPrefix` (`prj-`) | Once per project. |
+| The project's namespace: the name it picked, or else `<prefix><project-uid>`, where `<prefix>` is `global.namespaces.projectPrefix` (`prj-`) | Once per project. See [Creating a project namespace](#creating-a-project-namespace). |
 
 Create the infrastructure namespaces before you install the chart. If the Dapr namespace, `shared-postgresql` or `shared-kafka` is missing, the agent stops at startup with a Forbidden error containing `cannot create resource "namespaces"`, and keeps restarting until the namespace exists. If `shared-ratelimit-redis` is missing, the agent logs a warning and runs without the managed Redis.
 
@@ -268,55 +393,68 @@ If `agent.config.region_usage.enabled` is `true`, label the infrastructure names
 
 #### Creating a project namespace
 
-Diagrid Cloud gives a project its UID when you create the project, so you can only create the namespace after that:
+Each project runs in one namespace, and your team creates it. You can pick the namespace's name in one of two ways:
 
-1. Create the project, for example `diagrid project create my-project`.
-2. Read its UID: `diagrid project get my-project -o json | jq -r .metadata.uid`.
-3. Read your organization ID: `diagrid org current` prints `<name> (<org-id>)`.
-4. Create the namespace with the labels below.
+- **When you create the project.** Run `diagrid project create my-project --namespace team-a-orders`. The project stays pending until `team-a-orders` exists, then becomes ready.
+- **After you create it.** Create the project without `--namespace`. Its namespace is then `<prefix><project-uid>`, where `<prefix>` is `global.namespaces.projectPrefix`. To use a different name, create that namespace, then run `diagrid project update my-project --namespace team-a-orders` or click **Set up namespace** on the project in the console. You can only do this before the project has ever been ready. Once it has been ready in `<prefix><project-uid>`, it stays there.
 
-The project won't become ready until the namespace exists. The agent retries every 3 minutes at first, then waits longer between tries, up to 30 minutes. Once the namespace is there, the project becomes ready on the next try, so it can take up to about half an hour. Create the namespace right after step 1 to keep that wait short.
+You can set a project's namespace only once. After that you can't change it or remove it, because the project's workflow history, reminders, secrets and workload identities all refer to it. If a project picked its own namespace, a namespace named `<prefix><project-uid>` has nothing to do with that project. The project's Helm release is still named `<prefix><project-uid>` and is stored in the release namespace, where the agent runs (`cra-agent` by default), whichever namespace the project uses.
+
+Diagrid Cloud rejects a namespace name that:
+
+- isn't a valid Kubernetes namespace name (a DNS label of 63 characters or fewer)
+- is `default`, or starts with `kube-` or `prj-`
+- starts with the region's project prefix
+- is the region's release namespace or Dapr namespace
+- is already used by another project in the region
+
+It also rejects `--namespace` unless every cluster in the region, and every region in a region group, has `externally_managed_namespaces: true` and runs an agent new enough to report that setting. The region's `status.supportsProjectNamespaces` field in the API tells you whether it does. The console only shows the namespace field for regions where it does.
+
+You don't have to work out the name or the labels yourself. `diagrid project get my-project` prints the project's namespace. While the project is waiting for it, the command also prints a Namespace manifest with every value filled in, ready to pipe to `kubectl apply -f -`. `create` and `update` print the same manifest when you pass `--namespace`. In the console, **Set up namespace** shows the same YAML with a copy button. Both build the manifest from the `name` and `labels` in the project's `status.namespace` field in the API, so it always matches the region's project prefix and Pod Security level. It looks like this:
 
 ```yaml
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: <prefix><project-uid>
+  name: "team-a-orders"
   labels:
+    cra.diagrid.io/org-id: "<org-id>"
+    cra.diagrid.io/project-id: "<project-uid>"
+    cra.diagrid.io/project-name: "my-project"
     cra.diagrid.io/project-namespace: "true"
-    cra.diagrid.io/project-id: <project-uid>
-    cra.diagrid.io/org-id: <org-id>
-    cra.diagrid.io/project-name: my-project
-    pod-security.kubernetes.io/enforce: baseline
-    pod-security.kubernetes.io/warn: restricted
-    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit: "restricted"
+    pod-security.kubernetes.io/enforce: "baseline"
+    pod-security.kubernetes.io/warn: "restricted"
 ```
 
-These are the same labels the agent sets on namespaces it creates. If one is missing:
+The agent watches for new namespaces, so the project becomes ready within seconds of its namespace appearing. Agents released before this feature don't watch. They retry instead, waiting longer each time, from 3 minutes up to 30.
+
+These are the same labels the agent puts on namespaces it creates. They mark what runs in the namespace as part of the project. They don't decide which project owns the namespace: Diagrid Cloud and the region's services get that from the project itself. So putting another project's ID on a namespace doesn't give it any of that project's access. If a namespace's `cra.diagrid.io/project-id` label names a different project, the agent won't deploy into it, and the project stays pending with the error `namespace "<ns>" belongs to another project: its label cra.diagrid.io/project-id is "<id>"`. If a label is missing:
 
 | Label | What goes wrong without it |
 |-------|----------------------------|
-| `cra.diagrid.io/project-namespace` | When `networkPolicies.enabled` is `true`, the management service, Piko and the MCP bridge block traffic from the project's sidecars. Region usage doesn't count the namespace. |
-| `cra.diagrid.io/project-id`, `cra.diagrid.io/org-id` | The management service can't tell which project the namespace belongs to. The project has no workflow metrics or workflow graph, LLM token use can't be charged to its budget, and region usage isn't credited to it. |
+| `cra.diagrid.io/project-namespace` | When `networkPolicies.enabled` is `true`, the management service, Piko and the MCP bridge block traffic from the project's sidecars. If `cra.diagrid.io/project-id` is missing too, the gateway doesn't watch the namespace and routes no traffic to the project's App IDs. |
+| `cra.diagrid.io/project-id`, `cra.diagrid.io/org-id` | If `cra.diagrid.io/project-namespace` is missing too, the gateway doesn't watch the namespace and routes no traffic to the project's App IDs. Otherwise usually nothing: the region's services learn which project a namespace belongs to from Diagrid Cloud. Only while connected to a Diagrid Cloud release that doesn't send it does the management service read the project and organization from these labels, and without them it can't tell which project the namespace belongs to. |
 | `cra.diagrid.io/project-name` | Nothing. Nothing reads it; it just helps you find a project's namespace by name. |
 | `pod-security.kubernetes.io/*` | The cluster's default Pod Security rules apply instead of `baseline`. If your workloads need a lower `enforce` level, set one; see [Pod Security for project namespaces](#pod-security-for-project-namespaces). |
 
 #### Deleting a project
 
-When you delete a project, the agent removes everything it put in the project namespace, but leaves the namespace itself. Delete `<prefix><project-uid>` yourself once the project is gone.
+When you delete a project, the agent removes everything it put in the project namespace, but leaves the namespace itself. Delete the project's namespace yourself once the project is gone. After that, another project in the region can use its name.
 
 #### Turning the setting on or off for an existing region
 
 Switching the setting changes nothing for an existing project until the agent next updates that project's Helm release, which happens when something that goes into the release changes, such as its network policies. Projects created after the switch get the new behaviour straight away.
 
 - Turning it on: each existing project namespace stays, with its labels, and becomes yours to manage. On the next update Helm takes the namespace out of the project's release and tries to delete it. The agent's ClusterRole refuses, and Helm carries on. Keep the chart's ClusterRole in place when you switch: if the agent can still delete namespaces, Helm deletes each project's namespace and everything in it.
-- Turning it off: the agent can't take over a namespace your team created. Helm refuses it, and the project fails on its next update with an error containing `invalid ownership metadata`. Before you turn the setting off, give each such namespace the label `app.kubernetes.io/managed-by: Helm` and the annotations `meta.helm.sh/release-name: <prefix><project-uid>` and `meta.helm.sh/release-namespace: default`. Namespaces the agent created before the setting was turned on already have them.
+- Turning it off: the agent can't take over a namespace your team created. Helm refuses it, and the project fails on its next update with an error containing `invalid ownership metadata`. Before you turn the setting off, give each such namespace the label `app.kubernetes.io/managed-by: Helm` and the annotations `meta.helm.sh/release-name: <prefix><project-uid>` and `meta.helm.sh/release-namespace: <release namespace>`, the namespace the agent runs in (`cra-agent` by default). Use `<prefix><project-uid>` as the release name even when the project picked its own namespace. Namespaces the agent created before the setting was turned on already have them.
+- Turning it off doesn't move existing projects. A project that picked its own namespace keeps it, so that namespace needs the same label and annotations as any other. New projects in the region can't pick a namespace any more.
 
 #### When a namespace is missing
 
 No error mentions this setting, so look for these signs:
 
-- Project namespace missing: the project stays not ready, and the agent logs `Apply release <release> failed: ... namespaces "<prefix><project-uid>" not found`. In the `vcluster` workflow the error contains `cannot create resource "namespaces"` instead.
+- Project namespace missing: the project stays pending, and its status says `namespace "<ns>" does not exist`. `diagrid project get` shows this message along with the manifest to apply.
 - Infrastructure namespace missing: the agent keeps restarting, and its last log line contains `cannot create resource "namespaces"`.
 
 ### Images
@@ -337,7 +475,7 @@ The chart deploys these with its default values:
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Catalyst** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.138.0` | Consolidated Catalyst services image |
+| **Catalyst** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Consolidated Catalyst services image |
 | **Alpine k8s** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/alpine/k8s:1.36.0` | Utility image used by Helm install and cleanup hooks |
 | **Envoy Proxy** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/envoyproxy/envoy:distroless-v1.38.0` | Envoy proxy for gateway |
 | **Piko** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/diagrid-piko:v1.0.2` | Piko reverse tunneling service |
@@ -348,26 +486,27 @@ The agent deploys these into the cluster after installation:
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.138.0` | Catalyst Dapr server, injected into application pods |
-| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.138.0` | OTel collector for telemetry |
-| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.138.0` | Catalyst Dapr certificate authority |
-| **Dapr Control Plane (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/dapr:1.20.0-20261120-catalyst.1` | Catalyst Dapr control plane services |
+| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Catalyst Dapr server, injected into application pods |
+| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | OTel collector for telemetry |
+| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Catalyst Dapr certificate authority |
+| **Dapr Control Plane (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/dapr:1.20.0-20261207-catalyst.2` | Catalyst Dapr control plane services |
 | **JWT Key Rotation** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/k8s-tools:1.0.0` | Rotates the signing keys for workload JWTs |
 
 #### Optional Images
 
-With `global.consolidated_image.enabled: false` the separate images replace `catalyst-all`, and `mcp.enabled: true` adds the MCP bridge:
+With `global.consolidated_image.enabled: false` the separate images replace `catalyst-all`, `mcp.enabled: true` adds the MCP bridge, and `global.kafka.create: true` adds Kafka:
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/sidecar:1.138.0` | Catalyst Dapr server, injected into application pods |
-| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-otel-collector:1.138.0` | OTel collector for telemetry |
-| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/private-sentry:1.138.0` | Catalyst Dapr certificate authority |
-| **Catalyst Agent** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:1.138.0` | Catalyst agent service |
-| **Gateway Identity Injector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/identity-injector:1.138.0` | Identity injection service |
-| **Gateway Control Plane** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-gateway:1.138.0` | Gateway control plane service |
-| **Catalyst Management** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-management:1.138.0` | Catalyst management service |
-| **Catalyst MCP** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-mcp:1.138.0` | Catalyst MCP server |
+| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/sidecar:1.139.0` | Catalyst Dapr server, injected into application pods |
+| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-otel-collector:1.139.0` | OTel collector for telemetry |
+| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/private-sentry:1.139.0` | Catalyst Dapr certificate authority |
+| **Kafka** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/apache/kafka:4.3.2` | The Kafka the agent runs for managed pub/sub |
+| **Catalyst Agent** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:1.139.0` | Catalyst agent service |
+| **Gateway Identity Injector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/identity-injector:1.139.0` | Identity injection service |
+| **Gateway Control Plane** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-gateway:1.139.0` | Gateway control plane service |
+| **Catalyst Management** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-management:1.139.0` | Catalyst management service |
+| **Catalyst MCP** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-mcp:1.139.0` | Catalyst MCP server |
 <!-- END GENERATED IMAGES -->
 
 #### Add-on Images
@@ -541,7 +680,7 @@ agent:
 
 Any other value fails the install. `warn` and `audit` stay at `restricted` whatever you choose, so you still see which pods would not meet it. Changing the value relabels existing project namespaces on the agent's next reconcile.
 
-Namespaces provisioned externally (`agent.config.project.externally_managed_namespaces: true`) are not labelled by the agent, and `pod_security_enforce_level` has no effect on them; label them yourself, as shown in [Externally managed namespaces](#externally-managed-namespaces).
+The agent doesn't label namespaces your team creates (`agent.config.project.externally_managed_namespaces: true`), so label them yourself. There, `pod_security_enforce_level` only sets the level in the manifest that `diagrid project get` and the console show you (see [Creating a project namespace](#creating-a-project-namespace)). Changing it later doesn't relabel namespaces you already created.
 
 ### Pod Scheduling
 
@@ -553,7 +692,7 @@ Every Catalyst workload exposes standard Kubernetes scheduling primitives (`node
 
 - **Control-plane pods** the chart renders directly: agent, management, gateway.envoy, gateway.controlplane, piko.
 - **Dapr sidecars** the agent provisions per app.
-- **Per-project Dapr control plane** (sentry, scheduler, operator, placement) the agent provisions per project, and the JWT key-rotation CronJob beside the root Dapr control plane.
+- **The region's shared Dapr control plane** (sentry, scheduler, operator, placement) every project uses, and the JWT key-rotation CronJob beside it.
 - **Per-project OTel collectors** (metrics Deployment + logs DaemonSet) the agent provisions.
 
 Pin everything to one pool with a single block:
@@ -592,7 +731,7 @@ Agent-provisioned per-workload overrides:
 | Workload | Path |
 |---|---|
 | Dapr sidecars | `agent.config.sidecar.{node_selector,tolerations,affinity}` |
-| Per-project Dapr control plane, JWT key-rotation CronJob | `agent.config.internal_dapr.{node_selector,tolerations,affinity}` |
+| Shared Dapr control plane, JWT key-rotation CronJob | `agent.config.internal_dapr.{node_selector,tolerations,affinity}` |
 | Per-project OTel collectors | `agent.config.otel.{node_selector,tolerations,affinity}` |
 
 Example: pin everything to one pool, but also spread the gateway across nodes:
@@ -634,6 +773,34 @@ opentelemetry-deployment:
 
 See the [Kubernetes scheduling docs](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/) for the full field reference.
 
+### Sidecar names
+
+By default the agent names the Deployment of each App ID's sidecar `sidecar-<project-uid>-<appid-uid>`, for example `sidecar-14851-14858`. To see App ID names in `kubectl get deploy`, in pod names and in your own monitoring, set:
+
+```yaml
+agent:
+  config:
+    sidecar:
+      deployment_name_format: appid
+```
+
+| Value | Name |
+|---|---|
+| `release` (the default; leaving it unset means the same) | `sidecar-<project-uid>-<appid-uid>` |
+| `appid` | `<appid>-<appid-uid>`, for example `order-processor-14858` |
+
+The name applies to the sidecar's Deployment, HorizontalPodAutoscaler, PodDisruptionBudget, Roles and ConfigMaps, and to its pods. With `appid`, a name longer than 63 characters is shortened by cutting the end of the App ID name; the `-<appid-uid>` part is always kept whole. Three things do not change:
+
+- The ServiceAccount is still `sidecar-<project-uid>-<appid-uid>`, so a cloud workload identity bound to it by name (an Azure federated credential, an AWS IRSA trust policy or a GKE Workload Identity binding) works whichever value you choose.
+- The Service is still `<appid>-dapr`.
+- The `app.kubernetes.io/instance` label is still `sidecar-<project-uid>-<appid-uid>`. Select a sidecar's objects by it, or by `cra.diagrid.io/appid-uid=<appid-uid>`, if a script must work with both names.
+
+**The name is chosen once, when an App ID's sidecar is first created, and never changes.** Turning the setting on or off affects only App IDs created afterwards. Existing App IDs keep their names, because renaming a running sidecar would replace its Deployment, which makes the App ID unavailable until the new pods are ready.
+
+The agent refuses to start if `deployment_name_format` is set to any other value.
+
+Once any sidecar has been created with `appid`, do not roll the agent back to a version that predates `deployment_name_format`. That agent does not know the setting, so it applies each such sidecar again under `sidecar-<project-uid>-<appid-uid>`, replacing its Deployment.
+
 ### Availability
 
 Every chart-rendered workload that runs more than one replica (management by default; gateway and piko once you raise their replica counts or turn on `gateway.ha`) gets a `PodDisruptionBudget` with `minAvailable: 1` and a soft spread across nodes. Single-replica workloads render neither, so a PDB can never block a drain on a one-pod deployment.
@@ -654,6 +821,31 @@ The gateway Envoy also serves `/ready` and `/stats/prometheus` on a pod-IP `heal
 #### Root Dapr high availability
 
 The Dapr control plane the agent installs in `global.namespaces.dapr` runs three replicas each of operator, sentry and placement. `agent.config.internal_dapr.disable_root_dapr_ha: true` runs one of each instead, for an evaluation or development region; leave it `false` in production. The scheduler runs three replicas either way, each with a volume of `agent.config.internal_dapr.scheduler.storage_size` on the etcd backend.
+
+#### Dapr operator
+
+The region's Dapr operator, the `dapr-operator` Deployment in `global.namespaces.dapr`, runs the Catalyst operator: `/dapr-operator` in the consolidated image the agent runs from. It serves the Dapr operator API that sidecars call, on the same Service and port and under the same identity as the Dapr fork's operator, and it reads Dapr resources only in project namespaces, through the RoleBinding the agent creates in each (see [Dapr control plane](#6-dapr-control-plane)).
+
+Because the operator runs from the agent's own image, every agent upgrade changes the image of the `dapr-operator` Deployment and restarts its pods, even when the Dapr chart version stays the same. With HA on, the three replicas restart one at a time, so the operator API stays available, but each sidecar reconnects its operator stream once per agent release. Before the Catalyst operator, an agent upgrade that kept the Dapr chart left the operator running.
+
+`agent.config.internal_dapr.operator.catalyst_operator: false` runs the Dapr fork's operator instead, even when `agent.config.internal_dapr.operator.image` is set. A region without the consolidated image (`global.consolidated_image.enabled: false`) runs the fork's operator too, because the Catalyst operator ships only in that image. So does a region whose `agent.config.internal_dapr.chart_version` pins a Dapr chart older than `1.20.0-20261201-catalyst.2`, which cannot run another program in the `dapr-operator` Deployment; the agent logs a warning saying so when it starts. The fork operator's cluster-wide ClusterRole stays bound either way, so switching in either direction is a values change and the agent's next pass applies it.
+
+#### Dapr operator Secret reads
+
+A Diagrid-managed state store or pub/sub keeps its credentials in the project's managed secret store and names that store in `auth.secretStore`, so the sidecar reads them itself. It falls back to a Kubernetes Secret in the project namespace, read by the Dapr operator, in three cases:
+
+- **The region is in a region group.** Its members share one database, and the passive member cannot write to it.
+- **The region's management does not yet serve the API that writes the credentials.** This happens while the agent is upgraded before management, or when a region skips releases. A later reconcile moves the component once management is upgraded.
+- **The region's secrets provider gives a project no managed secret store.** This is `global.secrets.provider: inmemory`, which is also the agent's own default when no provider is configured.
+
+`agent.config.internal_dapr.operator.read_secrets` (default `true`) says whether the operator may read Kubernetes Secrets at all. With `false`, the agent never falls back: in each case it fails the component's reconcile with a reason naming this setting, and the release already deployed stays as it was. A region in a region group needs `true`.
+
+With `false`, the region also:
+
+- renders the operator's ClusterRole without its `secrets` rule;
+- reports the setting to Diagrid, which then refuses a tracing header `secretKeyRef` or `envRef`, and an HTTP endpoint `clientTLS`, in the region's projects. Set a tracing header's value directly instead: Diagrid stores it as a managed secret;
+- cannot join a region group. A region already in one keeps its membership, and the group's status warns until the setting is `true` again;
+- refuses to apply a Configuration, HTTP endpoint or MCP server stored earlier that still carries a reference the operator would resolve, and reports it failed with the reason.
 
 #### Gateway probe
 
@@ -760,6 +952,74 @@ streams changes via logical decoding). Catalyst's self-hosted PostgreSQL
    GRANT rds_replication TO <username>;
    ```
 
+##### User permissions (external PostgreSQL)
+
+The agent creates its own databases and users on the server. It creates a database for the
+region, one for the scheduler, and a database and a user for each project. So the user the agent
+connects as also needs `CREATEDB` and `CREATEROLE`:
+
+```sql
+ALTER ROLE <username> WITH CREATEDB CREATEROLE;
+```
+
+Without them, the agent fails with `permission denied to create database` or `permission denied
+to create role`. The user does not need to be a superuser.
+
+On PostgreSQL versions before 16, `CREATEROLE` lets the user change every role that is not a
+superuser, including roles that other applications on the same server use. From version 16, it
+can manage only the roles it created. If anything else shares the server, use PostgreSQL 16 or
+later.
+
+A self-hosted control plane and a region can share one PostgreSQL server. To set that up, see
+`guides/postgresql.md` in the Diagrid self-hosted package.
+
+##### Spreading workflow state over several servers
+
+A project's workflow history can be spread over more than one PostgreSQL server. Each workflow
+run stays on one server, and the runs of one App ID spread over all of them. This applies to
+projects created after you set it: a project keeps the servers it was created on, and a later
+change reaches only newer projects. Shard 0 is always the PostgreSQL configured above.
+
+With the self-hosted PostgreSQL, `count` is the number of instances, this one included. The agent
+creates the others in `global.namespaces.postgresql`, with the same `selfhosted` settings, and
+names them `shared-postgresql-shard-1`, `shared-postgresql-shard-2` and so on:
+
+```yaml
+global:
+  postgresql:
+    shards:
+      workflows:
+        count: 2
+```
+
+With an external PostgreSQL, list the other servers. Each takes the fields of `external` and a
+`name`:
+
+```yaml
+global:
+  postgresql:
+    create: false
+    external:
+      existing_secret_name: catalyst-postgres
+      existing_secret_namespace: catalyst
+    shards:
+      workflows:
+        external:
+          - name: shard-1
+            auth_type: connectionString
+            existing_secret_name: catalyst-postgres-shard-1
+            existing_secret_namespace: catalyst
+```
+
+A project records the names of its servers, so never rename or remove a server a project uses:
+the agent refuses to deploy that project's workflow state store until the server is back in the
+list. The user the agent connects to each server as needs the permissions described above.
+
+In a [region group](https://docs.diagrid.io/operate/platform-operations/region-groups), replicate
+each of these servers as you replicate the one above, and give every member the same list: the
+same names, in the same order, each pointing at that member's own replica of the server. A member
+accepts writes only when all of its servers do.
+
 #### Scheduler
 
 The Dapr scheduler persists per-project scheduler state: scheduled jobs, actor
@@ -852,8 +1112,25 @@ global:
     create: false
     # disabled: true turns managed Kafka off entirely (default). OVERRIDES create.
     disabled: true
+    selfhosted: {} # replica_count, persistence_storage_size, persistence_storage_class, resources, migrate
     external: {}   # brokers, auth_type, sasl_* when create: false
 ```
+
+For production, connect your own Kafka with `create: false` and `external`.
+
+`create: true` is for evaluation. The agent runs Kafka for you in `global.namespaces.kafka`: a StatefulSet named `diagrid-kafka` on the official `apache/kafka` image, in KRaft mode, with SASL/PLAIN credentials it generates into the Secret `diagrid-kafka`. It upgrades that Kafka whenever a new agent release changes it, and pulls the image from `global.image.registry` when that is set, so an air-gapped install mirrors `apache/kafka` there.
+
+| `selfhosted` key | Default | |
+|---|---|---|
+| `replica_count` | `1` | One broker fits any cluster, but pub/sub stops while it restarts. Set 3 or more to survive losing a broker: each broker runs on its own node, so 3 brokers need 3 schedulable nodes, and a topic keeps 3 copies of each message and keeps accepting writes with one broker down. `2` is refused |
+| `persistence_storage_size` | `1Gi` | Each broker's data volume |
+| `persistence_storage_class` | the cluster default | |
+| `resources` | 250m CPU and 1Gi memory requested, 1Gi memory limit | Half the memory limit goes to the JVM heap |
+| `migrate` | `false` | See below |
+
+`replica_count` and the two `persistence_*` keys only apply when the Kafka is created. Changing them later leaves the running Kafka as it is, with a warning in the agent log.
+
+Releases before this one ran a Bitnami Kafka, the `shared-kafka` release, whose images Bitnami no longer maintains. An upgraded region keeps using it, and the agent logs a deprecation warning on every start. To move to the new Kafka, set `selfhosted.migrate: true`. The agent installs `diagrid-kafka` and moves every project's pub/sub to it. Messages not yet consumed stay in the old Kafka and are lost. Once the region works, delete the old release with `helm uninstall shared-kafka -n <global.namespaces.kafka>`, and then its volumes.
 
 #### Redis
 
@@ -1020,6 +1297,57 @@ global:
       primary_key_version: 1
 ```
 
+##### Reusing the region's PostgreSQL (`use_global`)
+
+The provider can keep its secrets in the region's own PostgreSQL, the one behind
+`global.postgresql`, the way `scheduler.postgresql.use_global` does for the Dapr
+scheduler. Then no database, user or connection string has to be created for it:
+
+```yaml
+global:
+  secrets:
+    provider: postgresql
+    postgresql:
+      use_global: true
+      kek_provider: "local"
+      primary_encryption_key: "<64 hex characters>"
+      primary_key_version: 1
+```
+
+The agent creates a database named `db_secrets` in that PostgreSQL at startup,
+as it creates the scheduler's `sched` database, and migrates it with the
+region's PostgreSQL credentials. Everything else connects as `catalyst_secrets`,
+a role the agent creates with access to `db_secrets` and nothing else: each
+project's sidecar, and Management and the gateway, which read the role's
+connection from the `catalyst-secrets-postgresql` Secret the agent writes in its
+namespace. None of them holds the region's credentials for secrets, and their
+pods wait for the agent to write that Secret. In a region group member, whose PostgreSQL may be a read-only
+standby, the agent waits for `db_secrets` and that role to replicate instead of
+creating them, and every process there reads the secrets from the standby.
+Choose this at install: nothing moves secrets from one database
+to another later.
+
+Which connection is used, in this order:
+
+1. A `connection_string` in the values.
+2. A `connection_string` key in `existingSecret`.
+3. `use_global`, only when neither of the above is set.
+
+So a region that already has a connection string behaves exactly as before,
+whether or not `use_global` is set. The chart cannot see which keys
+`existingSecret` holds, so each process applies this order at startup and logs
+which connection it used.
+
+`use_global` covers only the connection. The key encryption key is configured
+as above, inline or in `existingSecret`.
+
+It needs a PostgreSQL to reuse: the chart refuses to render `use_global: true`
+with `global.postgresql.disabled: true`. The credentials come from the same
+place the agent's other region databases do: the self-hosted PostgreSQL's
+generated password, or `global.postgresql.external`. An external PostgreSQL on
+AWS IAM authentication has no password for the role to be created with, so set
+`connection_string` there instead.
+
 ##### Holding the KEK in Azure Key Vault
 
 `kek_provider: "azurekeyvault"` wraps each data encryption key with an RSA key
@@ -1167,7 +1495,7 @@ global:
       existingSecret: "catalyst-pg-secrets"
 ```
 
->NOTE: When `existingSecret` is set, **all** PostgreSQL secrets provider config is read from the referenced Kubernetes secret via environment variables. Nothing is written to the ConfigMap. All keys are read with `optional: true`, so keys that are absent from the secret are simply not set and the application uses its built-in defaults (useful for optional fields like secondary keys, or AWS KMS / Azure Key Vault config). By default the secret key names match the config field names. Override individual key names using `existingSecretKeys` if your secret uses different naming:
+>NOTE: When `existingSecret` is set, **all** PostgreSQL secrets provider config is read from the referenced Kubernetes secret via environment variables. Nothing is written to the ConfigMap, except `use_global: true` when it is set. All keys are read with `optional: true`, so keys that are absent from the secret are simply not set and the application uses its built-in defaults (useful for optional fields like secondary keys, or AWS KMS / Azure Key Vault config). By default the secret key names match the config field names. Override individual key names using `existingSecretKeys` if your secret uses different naming:
 
 ```yaml
 global:
@@ -1189,6 +1517,19 @@ so a region you own runs the assistant on a key Diagrid never sees.
 
 Leaving this unset is a normal installation: a region that runs no assistant, or one
 whose model provider needs no credential, needs nothing here.
+
+By default the key must be an OpenAI API key, for the model Diagrid chooses. A
+private region can run the assistant on its own model deployment instead, such as
+Azure OpenAI or Microsoft Foundry, by setting the model settings next to the key
+(see [Using your own model deployment](#using-your-own-model-deployment)). A public
+region always runs on Diagrid's model.
+
+In a private region you run yourself, adding the key is the whole setup: there is
+nothing to ask Diagrid for. Once the region reports the key, the assistant is built
+in the region on its own, provided your organization's plan includes the assistant
+and it is turned on.
+The [private-region setup guide](https://docs.diagrid.io/operate/platform-operations/diagrid-assistant-private-region/)
+walks through it.
 
 Prefer `existingSecret`, so the key never passes through a values file that may be
 committed, templated or copied around:
@@ -1218,6 +1559,17 @@ release namespace. Only its name and key reach the agent's ConfigMap; the materi
 is read at reconcile time and copied into the assistant's own project namespace,
 which is the only place the assistant's model component will resolve it from.
 
+The region reports whether it holds a key when the agent connects, not afterwards.
+A `helm upgrade` that sets `agent.reagent.llm` restarts the agent, so that needs
+nothing more. If you create the Secret named in `existingSecret`, or fill in its
+value, while the agent is already running, restart the agent Deployment so the
+region reports the key. It is named `agent` unless you set `agent.nameOverride` or
+`global.nameOverride`:
+
+```bash
+kubectl -n <release-namespace> rollout restart deploy/agent
+```
+
 To rotate, replace the Secret. Nothing needs to be reinstalled and no pod needs to
 be restarted: the agent re-applies the copy in the assistant's project namespace on
 the next reconcile of that project, and the running assistant then picks the new
@@ -1233,6 +1585,51 @@ the assistant's workload rather than waiting:
 kubectl rollout restart deployment -n <the assistant's project namespace> -l dapr.io/app-id=reagent
 ```
 
+#### Using your own model deployment
+
+In a private region, the assistant can run on a model deployment of your own
+rather than on OpenAI. Set the deployment's settings next to its key. For Azure
+OpenAI or Microsoft Foundry:
+
+```yaml
+agent:
+  reagent:
+    llm:
+      existingSecret:
+        name: catalyst-assistant-llm
+        key: api_key
+      apiType: azure
+      endpoint: https://<resource>.openai.azure.com/
+      apiVersion: "2025-04-01-preview"
+      model: <deployment-name>
+```
+
+| Value | Meaning |
+|---|---|
+| `apiType` | `openai` or `azure`. `azure` serves Azure OpenAI and Microsoft Foundry, and needs `endpoint` and `apiVersion`. |
+| `endpoint` | The provider's base URL. |
+| `apiVersion` | The Azure OpenAI API version. |
+| `model` | The model name, or for Azure the deployment name. |
+| `useResponsesAPI` | Use OpenAI's Responses API instead of Chat Completions. Unset keeps the default: on for OpenAI, off for Azure, where it is not supported. |
+
+Every setting is optional, and one you leave empty keeps Diagrid's. Only these
+settings leave the region, never the key. They need a key: the chart refuses
+settings without `existingSecret` or `apiKey`.
+
+The assistant offers tools on every turn, so pick a deployment of a model that
+accepts tools over Chat Completions. Some reasoning models accept tools only over
+the Responses API, which is not available with `apiType: azure`.
+
+The agent reports the settings when it connects, like the key. It refuses settings
+the assistant cannot run on, such as `apiType: azure` without `endpoint` or
+`apiVersion`: the region then reports that it cannot host the assistant, and the
+agent's log says why. A `helm upgrade` that changes the settings restarts the agent,
+and the assistant is rebuilt with them shortly after. If the region has more than
+one cluster, give each the same settings: a region whose clusters disagree gets no
+assistant until they match. A cluster whose agent is too old to report the settings
+counts as disagreeing, so a region with identical values on every cluster still gets
+no assistant until every cluster's agent is upgraded.
+
 ### Enterprise Identity (dp Sentry IdP Federation + OBO)
 
 Catalyst can propagate the invoking user's identity from an upstream IdP through to downstream MCP calls via on-behalf-of (OBO) tokens minted by dp Sentry. The three values that govern this live under `agent.config.internal_dapr.sentry.oidc`:
@@ -1241,9 +1638,13 @@ Catalyst can propagate the invoking user's identity from an upstream IdP through
 |---|---|---|---|
 | `agent.config.internal_dapr.sentry.oidc.idp_federation_enabled` | boolean | `false` | Whether dp Sentry validates inbound user JWTs against `IDPFederation` resources. |
 | `agent.config.internal_dapr.sentry.oidc.bootstrap_issuers` | array of strings | `[]` | Issuers dp Sentry pre-warms JWKS for on startup. Each entry must exactly match an `IDPFederation`'s `iss` (e.g. `https://<tenant>.auth0.com/`). Empty means no pre-warm; federations still work but the first request per issuer pays a cold-fetch. |
+| `agent.config.internal_dapr.sentry.oidc.skip_region_org_check_issuers` | array of strings | `[]` | Self-hosted only. A private region accepts a signed-in user's token only when its per-organization roles claim shows the user belongs to the region's organization. List your own sign-in provider's issuer (`admingrid.auth.oidc.issuerUrl`), which adds no such claim, or the region refuses your users' tokens. Each entry must exactly match the token's `iss`. |
+| `agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled` | boolean | `false` | Whether dp Sentry's on-behalf-of delegation grant refuses a credential unless its audience is in a project's namespace and names a known App ID, Agent or `MCPServer` of that project. dp Sentry stays not-ready until its `MCPServer`, App ID and `ProjectPlacement` caches have synced. Requires `idp_federation_enabled`; required by `--edge-auth-obo` in `mcp.extraArgs`. |
 | `agent.config.internal_dapr.sentry.oidc.mtls.enabled` | boolean | `false` | Whether dp Sentry serves its SPIFFE-mTLS `/token` listener. Sidecars reach the identity-assertion and OBO delegation grants over this listener. |
 
 **Activation rule (enforced by the JSON schema):** `idp_federation_enabled` and `mtls.enabled` must move together. Enabling federation without the mTLS listener leaves policied MCP calls failing closed at `503 oauth.verifier_unavailable`; enabling the listener without federation advertises an endpoint no federation resolves against. `helm install` / `helm upgrade` rejects the mismatch.
+
+**Audience check rule (enforced by the JSON schema and by catalyst-mcp):** `mcp_audience_check_enabled` requires `idp_federation_enabled`, and `--edge-auth-obo` in `mcp.extraArgs` requires `mcp_audience_check_enabled` when `mcp.enabled`. catalyst-mcp accepts an on-behalf-of credential for any audience namespace but the region's system namespaces, `default` and `kube-*`, and only the audience check confirms that namespace is a project's and the audience names a known App ID or MCP server of it. catalyst-mcp also refuses to start with `--edge-auth-obo` unless the agent has recorded the check as on in its `region-details` ConfigMap (`mcp-audience-check-enabled`), which it does at boot when `oidc.enabled`, `idp_federation_enabled` and `mcp_audience_check_enabled` are all on. Until the agent has recorded the region and the check, catalyst-mcp waits in its `wait-for-region-details` init container: on a new install until the region joins, and after an upgrade that first turns the check on until the new agent has booted.
 
 **When to enable:**
 - Only in environments that federate at least one IdP tenant. For onebox and cloud envs where Diagrid ships a bootstrap federation via ConfigMap (`catalyst-idp-federation-*`), the values are pre-set; overlays should not override them.
@@ -1265,11 +1666,11 @@ helm install catalyst ./catalyst \
   --set join_token="${JOIN_TOKEN}"
 ```
 
-The overlay enables HPAs, drops Kubernetes resource `limits` on Go components (which also drops the auto-derived `GOMEMLIMIT`), lowers log verbosity, and raises the per-project Dapr scheduler memory floor. See the [Production Tuning guide](../../guides/production/README.md) for the rationale behind each value, plus guidance on managed infrastructure (managed Kubernetes, managed PostgreSQL), PodDisruptionBudgets, securityContext hardening, and NetworkPolicies.
+The overlay enables HPAs, drops Kubernetes resource `limits` on Go components (which also drops the auto-derived `GOMEMLIMIT`), lowers log verbosity, and raises the shared Dapr scheduler's memory floor. See the [Production Tuning guide](../../guides/production/README.md) for the rationale behind each value, plus guidance on managed infrastructure (managed Kubernetes, managed PostgreSQL), PodDisruptionBudgets, securityContext hardening, and NetworkPolicies.
 
 ## Networking
 
-Catalyst Enterprise Self-Hosted requires outbound connectivity to Diagrid Cloud.
+A self-managed BYOC region requires outbound connectivity to Diagrid Cloud. On Enterprise Server, the Diagrid Cloud endpoints below are the control plane you installed, under its own domain, and its identity provider stands in for `login.diagrid.io`.
 
 | Endpoint | mTLS | Client | Purpose | Required |
 |---|---|---|---|---|
@@ -1283,6 +1684,8 @@ Catalyst Enterprise Self-Hosted requires outbound connectivity to Diagrid Cloud.
 | `catalyst-metrics.r1.diagrid.io` | No | metrics collector | Dapr runtime metrics | No |
 | `catalyst-logs.r1.diagrid.io` | No | logs collector | Dapr sidecar logs | No |
 | `tunnel-upstream.r1.diagrid.io` | No | management | Management API tunnel upstream, Piko | Only when `exposeTunnel` is set on the region |
+| `catalyst-releases.r1.diagrid.io` | Yes | agent | The release Diagrid says this region should install next | Only when `agent.config.release_availability.enabled` is set |
+| `client-events.r1.diagrid.io:443` | Yes | project sidecars | Events to the control plane's event bus | Only when `global.nats.endpoint` is set; the chart leaves it unset |
 
 Container image pulls are performed by the container runtime, not by this chart,
 so a proxy in front of the registry needs its CA in the nodes' trust store.
@@ -1397,21 +1800,32 @@ The Catalyst gateway is responsible for ingress traffic into the region, on the 
 
 So anything in front of the gateway, such as a cloud load balancer or your own, must forward TCP without terminating TLS or rejecting HTTP/2. An L7 proxy or WAF there breaks the passthrough hostnames. The [Gateway Exposure guide](../../guides/gateway-exposure/README.md#layer-4-only) lists what works and what breaks it on each cloud.
 
-You can provide your own TLS certificate and key for the gateway via the following Helm values. The certificate and key can be provided inline or via an existing Kubernetes secret.
+`gateway.tls.source` picks where the certificate comes from:
+
+| `source` | Certificate | Values |
+|---|---|---|
+| `selfSigned` | cert-manager creates a private CA for the region (ten years, keeps its key when renewed) and issues the certificate from it | `dnsNames` |
+| `issuer` | cert-manager issues it from your `Issuer` or `ClusterIssuer` | `dnsNames`, `issuerRef` |
+| `secret` (default) | a `kubernetes.io/tls` secret you supply | `existingSecret`, or inline `cert` and `key` |
 
 ```yaml
 gateway:
   tls:
     enabled: true
-    existingSecret: "my-tls-secret"
-    # Or provide cert/key inline
+    source: selfSigned
+    dnsNames:
+      - "*.myregion.example.com"
 ```
+
+`selfSigned` and `issuer` need cert-manager in the cluster. Their certificate lasts `gateway.tls.duration` (90 days) and renews `gateway.tls.renewBefore` (30 days) ahead. With any source the gateway reloads a renewed certificate without a restart.
+
+When a private CA signed the certificate, the agent hands it to every sidecar. It reads it from the secret under `gateway.tls.certificates.caFile`, which defaults to `ca.crt` for `selfSigned`; set it yourself for a private CA with `issuer` or `secret`.
 
 With `gateway.plaintextRedirect: true`, when the region's ingress is https and the gateway holds a certificate, the plaintext port (`gateway.envoy.service.port`, 8080 by default) answers every plain-HTTP request with a 308 redirect to https, and https responses carry `Strict-Transport-Security`. The one exception is the region-group health route, which stays reachable in plaintext; TLS passthrough to the Dapr control plane services on that port is unchanged, and a blocked region keeps answering 403 on both ports. A region whose ingress is http keeps serving all its routes on the plaintext port. Leave it off (the default) when a proxy in front of the gateway terminates TLS and forwards plain HTTP to that port, or every request is redirected back to that proxy.
 
 `gateway.corsAllowedOrigins` lists the Catalyst console origins whose browser requests the region's project endpoints accept (CORS). Leave it empty for the Diagrid-hosted consoles, the default. A self-hosted control plane sets its own console, for example `["https://catalyst.example.com"]`.
 
-For step-by-step instructions covering self-signed (dev), bring-your-own certificates, cert-manager integration, a [private or self-signed CA](../../guides/gateway-tls/README.md#private-or-self-signed-ca), and rotation, see the [Gateway TLS guide](../../guides/gateway-tls/README.md).
+For step-by-step instructions covering each source, a [private or self-signed CA](../../guides/gateway-tls/README.md#private-or-self-signed-ca) and rotation, see the [Gateway TLS guide](../../guides/gateway-tls/README.md).
 
 ### Gateway Address
 
@@ -1427,6 +1841,56 @@ gateway:
 With that set and `agent.config.host.ingress.ip_addr` empty, the chart points the agent at `gateway.envoy.service.name` in the release namespace. Set `agent.config.host.ingress.service.name` and `.namespace` only when the ingress is a different Service, or `ip_addr` when it has a static address. A `ClusterIP` or `NodePort` gateway gets no default, because it never receives a LoadBalancer address and the agent would exit waiting for one.
 
 The agent also reports the Service's `https` port (`gateway.envoy.service.httpsPort`, `8443` by default), or `agent.config.host.ingress.port` (`443` by default) when `ip_addr` is set. The region's `--ingress` must use the same port. For a public or private address, a fixed address, `NodePort` behind your own load balancer, the port and DNS, see the [Gateway Exposure guide](../../guides/gateway-exposure/README.md).
+
+### Calls from inside the cluster
+
+An app in the region's own cluster can reach its App ID without leaving the cluster, and without DNS for the
+region, once the cluster-local listener is on:
+
+```yaml
+gateway:
+  clusterLocal:
+    enabled: true
+```
+
+The app then calls the internal Service with the App ID's API token, which picks the App ID:
+
+```bash
+DAPR_HTTP_ENDPOINT=http://gateway-envoy-internal.cra-agent.svc.cluster.local:8081
+DAPR_GRPC_ENDPOINT=http://gateway-envoy-internal.cra-agent.svc.cluster.local:8081
+DAPR_API_TOKEN=<the App ID's API token>
+```
+
+The gateway serves this on a plaintext listener of its own, on `gateway.clusterLocal.port` (`8081`), exposed only
+by a `ClusterIP` Service of its own, `gateway.clusterLocal.service.name` (`gateway-envoy-internal`). The
+`gateway.envoy.service` Service, which a load balancer fronts, never carries that port, and the region's own
+listeners never carry its routes, so nothing outside the cluster reaches it whatever `Host` it sends. It serves
+every App ID of the region, in a wildcard region as in a single-hostname one, and nothing of the region's own. With
+`networkPolicies.enabled`, the gateway's policy admits that port only from pods in the cluster. It is plain HTTP
+only: the API token travels in the clear on the pod network.
+
+For the App ID to call the app back, give it an app endpoint on the app's Service
+(`diagrid appid create <app> --project <project> --app-endpoint http://<service>.<namespace>.svc.cluster.local:<port>`), and let the
+project namespaces reach the app's namespace. The default `blocked_egress` blocks private addresses, so add an
+`allowed_egress` entry. Selecting namespaces by label lets each app namespace opt in by being labelled:
+
+```yaml
+agent:
+  config:
+    project:
+      allowed_egress:
+        - name: app-callbacks
+          namespace_labels:
+            catalyst.diagrid.io/app-callbacks: "true"
+```
+
+```bash
+kubectl label namespace <app namespace> catalyst.diagrid.io/app-callbacks=true
+```
+
+A control plane in the same cluster can be dialled by its Service names too; then set
+`global.external_control_plane_url` to its public address, which the sidecars of external App IDs, running outside
+the cluster, send events to in place of `global.control_plane_url`.
 
 ### Managed Domain
 
@@ -1488,7 +1952,7 @@ networkPolicies:
   enabled: true
 ```
 
-This installs deny-all policies for both system namespaces plus the explicit allows Catalyst needs: intra-namespace traffic, project-sidecar access to piko/management and the Dapr control plane, public ingress to the gateway, and egress to DNS, the Kubernetes API server, the Diagrid control plane (public internet except private ranges, since standard NetworkPolicy cannot match hostnames), and project namespaces.
+This installs deny-all policies for both system namespaces plus the explicit allows Catalyst needs: intra-namespace traffic, project-sidecar access to piko/management and the Dapr control plane, public ingress to the gateway, and egress to DNS, the Kubernetes API server, the Diagrid control plane (public internet except private ranges, since standard NetworkPolicy cannot match hostnames), and project namespaces. In the Dapr namespace only Sentry gets the control plane egress: it fetches the control plane's trust anchors when it starts.
 
 These policies only take effect on clusters whose CNI enforces NetworkPolicy (Calico, Cilium, Azure NPM, ...). Without one they are silently inert; the agent logs a warning at startup when no enforcing CNI is detected.
 
@@ -1509,6 +1973,12 @@ networkPolicies:
   # PostgreSQL the chart creates: the allow follows global.namespaces.postgresql.
   postgres:
     namespace: "postgres"
+  # A control plane in this cluster, as the self-hosted colocated profile
+  # installs it. Its pods have private addresses, which the internet egress
+  # leaves out, so the release namespace and Sentry in the Dapr namespace are
+  # allowed every pod in this namespace.
+  controlPlane:
+    namespace: "controlplane"
   # Extra egress allows for private destinations (VNet databases, private
   # endpoints) that the internet-egress policy's private-range excepts block.
   extraEgress:
@@ -1528,8 +1998,8 @@ Catalyst configures Kubernetes `NetworkPolicy` resources per project namespace u
 | Key | What it does |
 |-----|--------------|
 | `agent.config.project.blocked_egress`  | Denies destinations in the sidecar `0.0.0.0/0` egress rule. CIDR-only (NetworkPolicy `except` limitation). |
-| `agent.config.project.allowed_egress`  | Additive egress allow rules. May target CIDRs and/or namespaces, with optional port scoping. |
-| `agent.config.project.allowed_ingress` | Additive ingress allow rules into project namespaces. May target CIDRs and/or namespaces, with optional port scoping. |
+| `agent.config.project.allowed_egress`  | Additive egress allow rules. May target CIDRs, namespaces by name and/or namespaces by label, with optional port scoping. |
+| `agent.config.project.allowed_ingress` | Additive ingress allow rules into project namespaces. May target CIDRs, namespaces by name and/or namespaces by label, with optional port scoping. |
 
 **Precedence: allow beats block.** NetworkPolicy rules are additive (the API server OR's them together), so any
 destination matched by an `allowed_egress` entry is reachable even if its CIDR also appears in `blocked_egress`. Use
@@ -1552,12 +2022,11 @@ which get a narrower policy of their own.
 | `allow-system-ingress-` | project pods | Ingress from the release namespace and `monitoring`, plus one rule per `allowed_ingress` entry. |
 | `allow-egress-management-` | project pods | Egress to the management pods in the release namespace. |
 | `allow-egress-piko-` | project pods | Egress to the Piko pods in the release namespace. |
-| `allow-dapr-root-access-` | project pods, on projects that use the shared Dapr control plane | Egress to the Dapr control plane in `global.namespaces.dapr`, and ingress from that namespace. |
-| `allow-dapr-cp-egress-` | pods labelled `app.kubernetes.io/name: dapr` | Egress to the Kubernetes API server, for a project that runs its own Dapr control plane. |
+| `allow-dapr-root-access-` | project pods | Egress to the Dapr control plane in `global.namespaces.dapr`, and ingress from that namespace. |
 | `allow-egress-shared-postgresql-`, `allow-egress-postgresql-secrets-`, `allow-egress-shared-kafka-`, `allow-egress-shared-redis-` | project pods, when that backend is in use | Egress to that backend's namespace or subnets. |
 
 Any other namespace, including the one your ingress controller runs in, needs an `allowed_egress` entry with
-`namespaces`.
+`namespaces` or `namespace_labels`.
 
 #### Default block list
 
@@ -1582,7 +2051,11 @@ Trim entries or replace the whole list to match your environment (e.g. on GKE/AK
 
 #### Allowing specific destinations
 
-Both `cidrs` and `namespaces` may be set on the same rule. Ports are optional and default to "all ports" when omitted:
+`cidrs`, `namespaces` and `namespace_labels` may all be set on the same rule. `namespace_labels` selects every
+namespace that carries all of the labels given, so a namespace opts in by being labelled, with no change to the
+region's values: use it for the namespaces of apps in this cluster that their App IDs call back (see
+[Calls from inside the cluster](#calls-from-inside-the-cluster)). Ports are optional and default to "all ports"
+when omitted:
 
 ```yaml
 agent:

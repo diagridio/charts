@@ -1,0 +1,46 @@
+suite: Test management workload metrics config
+templates:
+  - management/configmap.yaml
+
+tests:
+  - it: should write workload metrics off, pointing at the root Dapr scheduler
+    set:
+      join_token: "test-token"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "workload_metrics:\\n\\s+enabled: false\\n\\s+endpoints:\\n\\s+- http://dapr-scheduler-headless\\.root-dapr-system\\.svc\\.cluster\\.local:9090/metrics/scaling\\n"
+
+  - it: should point at the scheduler in the region's Dapr namespace
+    set:
+      join_token: "test-token"
+      global.namespaces.dapr: acme-dapr
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- http://dapr-scheduler-headless\\.acme-dapr\\.svc\\.cluster\\.local:9090/metrics/scaling\n"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "root-dapr-system"
+
+  - it: should write workload metrics on when enabled
+    set:
+      join_token: "test-token"
+      management.config.workload_metrics.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "workload_metrics:\\n\\s+enabled: true\\n"
+
+  - it: should honour an endpoint override
+    set:
+      join_token: "test-token"
+      management.config.workload_metrics.endpoints:
+        - http://metrics.example.svc:9090/metrics/scaling
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "- http://metrics\\.example\\.svc:9090/metrics/scaling"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "dapr-scheduler-headless"

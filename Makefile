@@ -62,14 +62,14 @@ helm-lint: helm-prereqs ## Lint the helm chart
 .PHONY: helm-test
 helm-test: helm-prereqs ## Run helm unit tests
 	@command -v helm >/dev/null 2>&1 || { echo "helm is not installed. Please install helm first."; exit 1; }
-	@helm plugin list | grep -q unittest || { echo "Installing helm-unittest plugin..."; helm plugin install https://github.com/helm-unittest/helm-unittest.git; }
+	@../scripts/install-helm-unittest.sh
 	cd $(CHART_DIR) && \
 	helm unittest --color .
 
 .PHONY: helm-test-verbose
 helm-test-verbose: ## Run helm unit tests with verbose output
 	@command -v helm >/dev/null 2>&1 || { echo "helm is not installed. Please install helm first."; exit 1; }
-	@helm plugin list | grep -q unittest || { echo "Installing helm-unittest plugin..."; helm plugin install https://github.com/helm-unittest/helm-unittest.git; }
+	@../scripts/install-helm-unittest.sh
 	cd $(CHART_DIR) && \
 	helm unittest --color -d .
 
@@ -90,7 +90,15 @@ helm-dependency-update: ## Update helm dependencies
 	helm dependency update ./
 
 .PHONY: helm-prereqs
+# CI sets HELM_DEPS_FROM_MIRROR=true to take the subcharts from our chart
+# mirror (deploy/mirrored-charts.txt): their upstream repositories serve them
+# from GitHub release assets, which have been failing on our runners.
+ifeq ($(HELM_DEPS_FROM_MIRROR),true)
+helm-prereqs:
+	../deploy/scripts/prefill-chart-deps.sh $(CHART_DIR)
+else
 helm-prereqs: helm-add-repos helm-dependency-build helm-dependency-update ## Install helm dependencies
+endif
 
 .PHONY: helm-template
 helm-template: helm-prereqs ## Render helm chart

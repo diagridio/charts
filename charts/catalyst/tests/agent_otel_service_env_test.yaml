@@ -1,0 +1,62 @@
+suite: Test the agent is told its own Service, for the metrics collector
+templates:
+  - agent/deployment.yaml
+  - agent/service.yaml
+  # deployment.yaml includes configmap.yaml for its checksum annotation.
+  - agent/configmap.yaml
+
+tests:
+  # The agent hands the collector it installs <name>.<namespace>:<port>, which
+  # the collector scrapes and reads sidecar discovery from, so the two env vars
+  # must name the Service this chart renders and the port it listens on.
+  - it: names the agent Service and its port by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CRA_OTEL_AGENT_SERVICE_NAME
+            value: agent
+        template: agent/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CRA_OTEL_AGENT_SERVICE_PORT
+            value: "9090"
+        template: agent/deployment.yaml
+      - equal:
+          path: metadata.name
+          value: agent
+        template: agent/service.yaml
+
+  - it: follows a renamed agent and its Service port
+    set:
+      join_token: "test-token"
+      agent.nameOverride: catalyst-agent
+      agent.service.port: 9191
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CRA_OTEL_AGENT_SERVICE_NAME
+            value: catalyst-agent
+        template: agent/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CRA_OTEL_AGENT_SERVICE_PORT
+            value: "9191"
+        template: agent/deployment.yaml
+      - equal:
+          path: metadata.name
+          value: catalyst-agent
+        template: agent/service.yaml
+      - contains:
+          path: spec.ports
+          content:
+            name: cra-agent-metrics
+            port: 9191
+            protocol: TCP
+            targetPort: 9090
+        template: agent/service.yaml

@@ -74,6 +74,63 @@ Get the name of the TLS secret to use
 {{- end }}
 
 {{/*
+The key in the TLS secret that holds the CA the agent hands to sidecars.
+selfSigned always has one: the chart's own CA, which cert-manager writes as
+ca.crt.
+*/}}
+{{- define "gateway.tlsCAFile" -}}
+{{- .Values.gateway.tls.certificates.caFile | default (ternary "ca.crt" "" (eq (include "gateway.tlsSource" .) "selfSigned")) }}
+{{- end }}
+
+{{/*
+Where the gateway's certificate comes from (the schema limits it to secret,
+selfSigned or issuer), checked against the values that only make sense for one
+source.
+*/}}
+{{- define "gateway.tlsSource" -}}
+{{- $tls := .Values.gateway.tls -}}
+{{- $source := $tls.source | default "secret" -}}
+{{- if ne $source "secret" -}}
+  {{- if not $tls.enabled -}}
+    {{- fail (printf "gateway.tls.source %s needs gateway.tls.enabled: true" $source) -}}
+  {{- end -}}
+  {{- if or $tls.existingSecret $tls.cert $tls.key -}}
+    {{- fail (printf "gateway.tls.source %s has cert-manager write the secret; remove gateway.tls.existingSecret, cert and key, or use source: secret" $source) -}}
+  {{- end -}}
+  {{- if not $tls.dnsNames -}}
+    {{- fail (printf "gateway.tls.source %s needs gateway.tls.dnsNames, such as [\"*.<region domain>\"]" $source) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $source "issuer") (not ($tls.issuerRef | default dict).name) -}}
+  {{- fail "gateway.tls.source issuer needs gateway.tls.issuerRef.name: the cert-manager Issuer or ClusterIssuer to sign with" -}}
+{{- end -}}
+{{- $source -}}
+{{- end }}
+
+{{/*
+gateway.clusterLocalCheck fails when gateway.clusterLocal.port is a port the
+gateway's pod already listens on: Envoy would refuse the listener, and keep
+serving its last config without saying so in anything but its own log.
+Renders nothing.
+*/}}
+{{- define "gateway.clusterLocalCheck" -}}
+{{- $gw := .Values.gateway -}}
+{{- $port := int $gw.clusterLocal.port -}}
+{{- $taken := dict
+      "gateway.envoy.service.targetPort" $gw.envoy.service.targetPort
+      "the HTTPS listener" 8443
+      "gateway.envoy.admin.port" $gw.envoy.admin.port
+      "gateway.envoy.health.port" $gw.envoy.health.port
+      "gateway.controlplane.deployment.httpHealthCheck.containerPort" $gw.controlplane.deployment.httpHealthCheck.containerPort
+      "gateway.controlplane.deployment.httpXDS.containerPort" $gw.controlplane.deployment.httpXDS.containerPort -}}
+{{- range $name := keys $taken | sortAlpha -}}
+  {{- if eq $port (int (get $taken $name)) -}}
+    {{- fail (printf "gateway.clusterLocal.port %d is also %s; choose another port" $port $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Identity-injector env block, shared by the long-running sidecar and the
 initContainer for both gateway and gateway-controlplane deployments.
 

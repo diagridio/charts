@@ -1,0 +1,27 @@
+{{- /*
+Internal Dapr namespace (global.namespaces.dapr). The agent installs Dapr there
+at runtime, but the namespace must exist at install time: the agent's Role in it
+(agent/rbac-namespaced.yaml) and, with networkPolicies.enabled, the policies in
+network-policies.yaml are applied there.
+
+The lookup guard skips the manifest when the namespace already exists (on
+established installs the agent created it, and helm refuses to adopt resources
+it doesn't own). resource-policy: keep stops helm from deleting it out from
+under the runtime install on uninstall or on upgrades that drop it from the
+release; the cleanup post-delete hook owns its teardown.
+
+Not rendered when the Dapr namespace is the release namespace, which exists.
+*/}}
+{{- $daprNs := include "catalyst.daprNamespace" . }}
+{{- if ne $daprNs .Release.Namespace }}
+{{- if not (lookup "v1" "Namespace" "" $daprNs) }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $daprNs }}
+  annotations:
+    helm.sh/resource-policy: keep
+    # Argo CD ignores the Helm annotation and, rendering with helm template, always owns this namespace: never let it prune or delete it.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+{{- end }}
+{{- end }}

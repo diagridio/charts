@@ -4,9 +4,9 @@
 #   helm install catalyst oci://public.ecr.aws/diagrid/catalyst \
 #     -n cra-agent --create-namespace \
 #     -f catalyst/examples/kind.yaml \
-#     --set join_token="${JOIN_TOKEN}" \
-#     --set-file gateway.tls.cert=server.pem \
-#     --set-file gateway.tls.key=server-key.pem
+#     --set join_token="${JOIN_TOKEN}"
+#
+# Needs cert-manager in the cluster, which the guide installs first.
 #
 # Not for production: the database credentials are inline and the gateway
 # certificate is self-signed. Start from ../values-production.yaml instead.
@@ -33,15 +33,28 @@ global:
       # line when yours does.
       disable_tls: true
 
-# agent:
-#   config:
-#     internal_dapr:
-#       scheduler:
-#         backend_type: etcd
-#         storage_size: 8Gi
+agent:
+  config:
+    # App IDs keep workflow state in that PostgreSQL. Project network policies
+    # block in-cluster addresses by default, so let projects reach it.
+    project:
+      allowed_egress:
+        - name: postgres
+          namespaces: [postgres]
+          ports:
+            - port: 5432
+              protocol: TCP
+    # internal_dapr:
+    #   scheduler:
+    #     backend_type: etcd
+    #     storage_size: 8Gi
 
 gateway:
-  # Serve the region over HTTPS. The certificate and key are passed with
-  # --set-file at install time (see the command above).
+  # Serve the region over HTTPS with a certificate cert-manager issues from a
+  # private CA it creates for the region. The names match the region's
+  # --ingress, https://*.127.0.0.1.nip.io:9082.
   tls:
     enabled: true
+    source: selfSigned
+    dnsNames:
+      - "*.127.0.0.1.nip.io"

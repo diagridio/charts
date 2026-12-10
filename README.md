@@ -12,9 +12,11 @@ https://catalyst.diagrid.io
 
 Catalyst is an enterprise platform for workflow orchestration, service discovery and pub/sub, powered by Dapr. Build apps and AI agents that are compliant, secure and failure-proof. Find out more at [diagrid.io/catalyst](https://www.diagrid.io/catalyst).
 
-**Catalyst Enterprise Self-Hosted** enables you to self-host a Catalyst region within your own environment while using it as a service via Diagrid Cloud. This architecture separates the control plane (hosted by Diagrid Cloud) from the data plane (hosted in your Kubernetes cluster). The control plane manages configuration, while the data plane handles application connectivity and data.
+**Self-managed BYOC** (bring your own cloud) runs a Catalyst region in your own Kubernetes cluster while using it as a service via Diagrid Cloud. This architecture separates the control plane (hosted by Diagrid Cloud) from the data plane (hosted in your Kubernetes cluster). The control plane manages configuration, while the data plane handles application connectivity and data.
 
-You interact with your Catalyst Enterprise Self-Hosted installation via the [Diagrid Cloud web console](https://catalyst.diagrid.io) and CLI. The console fetches app data directly from your installation, so your machine must be able to reach your Catalyst Enterprise Self-Hosted ingress.
+This chart is also the data plane of **Enterprise Server**, where you run the control plane as well. There, wherever this documentation names Diagrid Cloud or an `r1.diagrid.io` endpoint, read the control plane you installed.
+
+You interact with your self-managed region via the [Diagrid Cloud web console](https://catalyst.diagrid.io) and CLI. The console fetches app data directly from your region, so your machine must be able to reach the region's ingress.
 
 ![Catalyst](./assets/img/catalyst.svg)
 
@@ -50,6 +52,7 @@ Catalyst supports the following Dapr APIs:
 - [Deploying to Azure Kubernetes Service (AKS)](./guides/azure/README.md)
 - [Deploying to AWS Elastic Kubernetes Service (EKS)](./guides/aws/README.md)
 - [Exposing the Catalyst gateway](./guides/gateway-exposure/README.md) — load balancer, public or private address, port, DNS
+- [Configuring gateway TLS](./guides/gateway-tls/README.md) — a self-signed certificate, one from your cert-manager issuer, or your own
 - [Configuring Dapr PKI with cert-manager](./guides/dapr-pki/README.md)
 - [Enabling tracing for Catalyst apps](./guides/tracing/README.md)
 - [Air-gapped / private registry installs](./guides/air-gapped/README.md)

@@ -318,6 +318,26 @@ tests:
           pattern: "control_plane_http_insecure: true"
         template: agent/configmap.yaml
 
+  - it: should leave external_control_plane_url out of the agent configmap by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "external_control_plane_url"
+        template: agent/configmap.yaml
+
+  - it: should propagate external_control_plane_url to the agent configmap
+    set:
+      join_token: "test-token"
+      global.control_plane_url: "catalyst-cloudgrid-cloudruntime-dataplane-api.controlplane.svc.cluster.local:80"
+      global.external_control_plane_url: "catalyst-cloud.example.com:443"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "external_control_plane_url: catalyst-cloud.example.com:443"
+        template: agent/configmap.yaml
+
   - it: should propagate control plane fields to management configmap
     set:
       join_token: "test-token"
@@ -398,4 +418,26 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: "disable_root_dapr_ha: true"
+        template: agent/configmap.yaml
+
+  # -------------------------------------------------------------------------
+  # Dapr operator Secret reads
+  # -------------------------------------------------------------------------
+  - it: should let the Dapr operator read Secrets by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "operator:\\n(\\s+image: .*\\n)?\\s+read_secrets: true"
+        template: agent/configmap.yaml
+
+  - it: should pass operator.read_secrets false through to the agent
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.operator.read_secrets: false
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "operator:\\n(\\s+image: .*\\n)?\\s+read_secrets: false"
         template: agent/configmap.yaml

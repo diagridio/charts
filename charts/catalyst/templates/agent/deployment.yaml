@@ -15,6 +15,9 @@ spec:
     metadata:
       annotations:
         checksum/cra-agent-config: {{ include (print $.Template.BasePath "/agent/configmap.yaml") . | sha256sum }}
+        {{- /* The agent reads the gateway's CA once at start, so a new source,
+        issuer or secret, which may leave its config unchanged, must restart it. */}}
+        checksum/gateway-tls: {{ toJson .Values.gateway.tls | sha256sum }}
         {{- with include "catalyst.trustedCA.podAnnotation" . }}{{- . | nindent 8 }}{{- end }}
         dapr.io/app-id: agent
         dapr.io/config: agent
@@ -51,6 +54,13 @@ spec:
                 fieldPath: metadata.namespace
           - name: CONFIG_FILE_DIR
             value: /etc/cra-agent
+          {{- /* The agent's own Service (service.yaml), which the metrics */}}
+          {{- /* collector the agent installs scrapes and reads sidecar */}}
+          {{- /* discovery from. */}}
+          - name: CRA_OTEL_AGENT_SERVICE_NAME
+            value: {{ include "agent.name" . | quote }}
+          - name: CRA_OTEL_AGENT_SERVICE_PORT
+            value: {{ .Values.agent.service.port | quote }}
           {{- /* Report the deployed image tag as the agent version. Release */}}
           {{- /* artifacts are built once with an RC version baked into the */}}
           {{- /* binary, then promoted to stable by retagging the same image, */}}

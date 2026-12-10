@@ -18,7 +18,7 @@ This guide shows how to deploy [Diagrid Catalyst](https://docs.diagrid.io/cataly
 
 Create a Kind cluster:
 
-```bash
+```bash e2e=create-cluster
 kind create cluster --name catalyst
 ```
 
@@ -26,7 +26,7 @@ kind create cluster --name catalyst
 
 Use the [Diagrid CLI](https://docs.diagrid.io/catalyst/references/cli-reference/intro) to create a new Region:
 
-```bash
+```bash e2e=create-region
 # --api is only required when running against a none production environment.
 diagrid login
 
@@ -48,7 +48,7 @@ If you want to use the [Dapr Workflow API](https://docs.dapr.io/developing-appli
 > (This tuning is only needed for external PostgreSQL; the chart's self-hosted managed
 > PostgreSQL, `global.postgresql.create: true`, already sets it for you.)
 
-```bash
+```bash e2e=install-postgres
 # Add Bitnami chart repository
 helm repo add bitnami https://charts.bitnami.com/bitnami
 helm repo update
@@ -76,153 +76,107 @@ helm install postgres bitnami/postgresql \
   -f postgres-values.yaml
 ```
 
-## Step 4: Create self-signed certificate 🔐
+## Step 4: Install cert-manager 🔐
 
-# Install Cloudflare's CFSSL tool
-```bash
-# On macOS with Homebrew
-brew install cfssl
+The region serves HTTPS with a self-signed certificate. The chart has
+[cert-manager](https://cert-manager.io/) create a private CA for the region and issue the
+certificate from it, and renews it for you.
 
-# Or download binaries directly
-go install github.com/cloudflare/cfssl/cmd/cfssl@latest
-go install github.com/cloudflare/cfssl/cmd/cfssljson@latest
+```bash e2e=install-cert-manager
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+     -n cert-manager \
+     --create-namespace \
+     --version v1.19.2 \
+     --set crds.enabled=true \
+     --wait
 ```
 
-# Create a CA certificate configuration file
-
-```bash
-cat > ca-config.json << EOF
-{
-  "signing": {
-    "default": {
-      "expiry": "8760h"
-    },
-    "profiles": {
-      "server": {
-        "usages": ["signing", "key encipherment", "server auth"],
-        "expiry": "8760h"
-      }
-    }
-  }
-}
-EOF
-```
-
-# Create a certificate signing request (CSR) configuration file
-
-Notice the use of the wildcard domain `*.127.0.0.1.nip.io` matching the ingress we
-specified when creating the region.
-
-```bash
-cat > cert-csr.json << EOF
-{
-  "CN": "*.127.0.0.1.nip.io",
-  "hosts": [
-    "*.127.0.0.1.nip.io"
-  ],
-  "key": {
-    "algo": "ecdsa",
-    "size": 256
-  },
-  "names": [
-    {
-      "C": "US",
-      "L": "Seattle",
-      "O": "Awesome Company",
-      "OU": "Engineering",
-      "ST": "Washington"
-    }
-  ]
-}
-EOF
-```
-
-# Generate the CA and server certificates
-
-```bash
-cfssl gencert -initca cert-csr.json | cfssljson -bare ca
-cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=ca-config.json -profile=server cert-csr.json | cfssljson -bare server
-```
-
-# Trust the CA certificate
-
-## On macOS
-
-```bash
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem
-```
-
-## On Linux (Ubuntu)
-
-```bash
-# Copy certificate to trusted location
-sudo cp ca.pem /usr/local/share/ca-certificates/kind-ca.crt
-
-# Update CA certificates
-sudo update-ca-certificates
-```
-
-## On Windows
-
-```powershell
-# Import the certificate
-Import-Certificate -FilePath "ca.pem" -CertStoreLocation Cert:\LocalMachine\Root
-```
+Skip this step if the cluster already runs cert-manager.
 
 ## Step 5: Configure and Install Catalyst ⚡️
 
 The chart ships a values file for this guide,
 [`examples/kind.yaml`](../../charts/catalyst/examples/kind.yaml). Pull the chart to get it:
 
-```bash
-helm pull oci://public.ecr.aws/diagrid/catalyst --version 1.138.0 --untar
+```bash e2e=pull-chart
+helm pull oci://public.ecr.aws/diagrid/catalyst --version 1.139.0 --untar
 ```
 
 It points Catalyst at the PostgreSQL you installed in step 3 and turns on HTTPS for the
-gateway. If you skipped PostgreSQL, edit `catalyst/examples/kind.yaml` as its comments
-describe: Postgres off, and the scheduler on etcd.
+gateway with a self-signed certificate for `*.127.0.0.1.nip.io`
+(`gateway.tls.source: selfSigned`). If you skipped PostgreSQL, edit
+`catalyst/examples/kind.yaml` as its comments describe: Postgres off, and the scheduler on etcd.
 
 Install the Catalyst Helm chart:
 
-```bash
+```bash e2e=install-catalyst
 # Install Catalyst using the Helm chart
 helm install catalyst oci://public.ecr.aws/diagrid/catalyst \
      -n cra-agent \
      --create-namespace \
      -f catalyst/examples/kind.yaml \
      --set join_token="${JOIN_TOKEN}" \
-     --set-file gateway.tls.cert=server.pem \
-     --set-file gateway.tls.key=server-key.pem \
-     --version 1.138.0
+     --version 1.139.0
 ```
 
-## Step 5: Verify the Installation ✅
+Trust the region's CA on your machine, so the CLI and your browser accept the certificate.
+cert-manager writes it into the gateway's secret as `ca.crt`:
+
+```bash e2e=export-ca
+kubectl -n cra-agent wait --for=condition=ready certificate/catalyst-gateway-tls --timeout=2m
+kubectl -n cra-agent get secret catalyst-gateway-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+```
+
+On macOS:
+
+```bash e2e=trust-ca-macos
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.crt
+```
+
+On Linux (Ubuntu):
+
+```bash e2e=trust-ca-linux
+sudo cp ca.crt /usr/local/share/ca-certificates/catalyst-kind-ca.crt
+sudo update-ca-certificates
+```
+
+On Windows:
+
+```powershell e2e=trust-ca-windows
+Import-Certificate -FilePath "ca.crt" -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+The CA is valid for ten years and survives certificate renewals, so you trust it once. The
+region's sidecars get it from the agent; you do not configure them.
+
+## Step 6: Verify the Installation ✅
 
 Wait for all the Kubernetes pods to be ready:
 
 > [!NOTE]
 > This may take several minutes  ⏳
 
-```bash
+```bash e2e=verify-install
 kubectl -n cra-agent wait --for=condition=ready pod --all --timeout=5m
 
 # Verify the region exists and is connected
 diagrid region list
 ```
 
-## Step 6: Port Forward to Gateway
+## Step 7: Port Forward to Gateway
 
-Port forward to the Gateway to expose Catalyst to your host machine.
+Port forward to the Gateway to expose Catalyst to your host machine. The command keeps
+running: leave it open, and run the next steps in another terminal.
 
-```bash
+```bash e2e=port-forward
 kubectl port-forward -n cra-agent svc/gateway-envoy 9082:8443
 ```
 
-## Step 7: Create a Project and Deploy App Identities 🚀
+## Step 8: Create a Project and Deploy App Identities 🚀
 
 Create a Project in your Region
 
-```bash
+```bash e2e=create-project
 # Create the project
 diagrid project create kind-project --region kind-region
 
@@ -231,30 +185,33 @@ diagrid project use kind-project
 ```
 
 Create [App Identities](https://docs.diagrid.io/catalyst/concepts/appids)
-```bash
-diagrid appid create app1
-diagrid appid create app2
-
-# Wait until the appids are ready
-diagrid appid list
+```bash e2e=create-appids
+# --wait returns once each App ID is ready
+diagrid appid create app1 --wait
+diagrid appid create app2 --wait
 ```
 
-Send messages between your App Identities
+Send messages between your App Identities. Start a listener for app1 and leave it running:
 
-```bash
-# Start a listener for app1, wait until a log line like:
+```bash e2e=listen-app1
+# Wait until a log line like:
 # ✅ Connected App ID "app1" to http://localhost:61016 ⚡️
 diagrid listen -a app1
+```
 
-# Call app1 from app2
+In a second terminal, call app1 from app2:
+
+```bash e2e=invoke-app1
 diagrid call invoke get app1.hello -a app2
+```
 
-# You will now see the requests being received on your app 1 listener
-# ...
-# {
-#   "method": "GET",
-#   "url": "/hello"
-# }
+The listener for app1 prints the request it received:
+
+```json
+{
+  "method": "GET",
+  "url": "/hello"
+}
 ```
 
 This proves that you are able to use [Dapr's service invocation API](https://docs.dapr.io/developing-applications/building-blocks/service-invocation/service-invocation-overview/) by calling your App Identity via the forwarded port.
@@ -263,11 +220,11 @@ In this scenario, we have used the Diagrid CLI to act as both the sending and re
 
 To view more details, open the Catalyst web console by running:
 
-```bash
+```bash e2e=open-console
 # Open the Catalyst console in your web browser
 diagrid web
 ```
 
-## Step 8: Write your applications 🎩
+## Step 9: Write your applications 🎩
 
 Now that you've demonstrated how to deploy a Project to your Catalyst Region along with 2 App Identities. You can head over to our [local development docs](https://docs.diagrid.io/catalyst/how-to-guides/develop-locally) to see how to start writing applications that can leverage App Identities to easily build distributed systems.

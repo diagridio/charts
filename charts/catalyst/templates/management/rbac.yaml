@@ -1,37 +1,47 @@
+{{- /*
+Management's grants. The ClusterRole holds only what management needs in
+namespaces it does not know at install time (project namespaces). What it uses
+only in its own namespace, the release namespace, is in the Role below.
+*/}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ include "management.serviceAccountName" . }}
 rules:
-# ConfigMaps — informer (list, watch) + patch (xrs ACK annotations) + get (region details)
+# ConfigMaps — xRS informer in each project namespace (list, watch) + patch (xrs ACK annotations) + get (region details)
 - apiGroups: [""]
   resources: ["configmaps"]
   verbs: ["get", "list", "watch", "patch"]
-# Secrets — informer (list, watch) + CRUD on per-project/per-appid token secrets
+# Secrets — workflow backend informer in each project namespace (list, watch) + CRUD on per-project/per-appid token secrets
 - apiGroups: [""]
   resources: ["secrets"]
   verbs: ["get", "list", "watch", "create", "update", "delete"]
-# Namespaces — get + list (project namespace lookup) + watch (project name resolver informer)
+# Namespaces — only when the control plane streams no project placements; with
+# placements, management reads no Namespace.
+#   get   — a project's namespace by name, and its org and project labels
+#           (internal/component)
+#   list  — that lookup by labels when the name misses (internal/component),
+#           and the namespace informers' list
+#   watch — two namespace informers: one across the cluster finds the project
+#           namespaces the informers above run in; one on labelled namespaces
+#           tells the project name resolver a project namespace is going or gone
 - apiGroups: [""]
   resources: ["namespaces"]
   verbs: ["get", "list", "watch"]
-# Leases — leader election (get-or-create, periodic update)
-- apiGroups: ["coordination.k8s.io"]
-  resources: ["leases"]
-  verbs: ["get", "create", "update"]
-# Dapr components — read-only (component lookup, kafka topology)
-- apiGroups: ["dapr.io"]
+# Dapr components in project namespaces — get by name and list by label
+# (internal/component, kafka topology). Nothing watches them. dapr.diagrid.io
+# holds the agent's second copy of each, which management reads first when
+# agent.config.internal_dapr.prefer_diagrid_api_group is on. It is granted
+# whatever the setting, so turning it on needs no RBAC change.
+- apiGroups: ["dapr.io", "dapr.diagrid.io"]
   resources: ["components"]
-  verbs: ["get", "list", "watch"]
-# Dapr configurations — read-only
-- apiGroups: ["dapr.io"]
-  resources: ["configurations"]
-  verbs: ["get", "list", "watch"]
-# EndpointSlices — read-only: counts an App ID's ready sidecar pods, so the
-# workflow worker pre-check only runs when there is exactly one
+  verbs: ["get", "list"]
+# EndpointSlices — list only: counts an App ID's ready sidecar pods from the
+# slices of its <app>-dapr Service, so the workflow worker pre-check only runs
+# when there is exactly one (internal/management/sidecar/endpoints.go).
 - apiGroups: ["discovery.k8s.io"]
   resources: ["endpointslices"]
-  verbs: ["get", "list"]
+  verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -43,5 +53,40 @@ subjects:
   namespace: {{ .Release.Namespace }}
 roleRef:
   kind: ClusterRole
+  name: {{ include "management.serviceAccountName" . }}
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "management.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+rules:
+# Leases — leader election for the graph processing job, on the
+# management-graph-processing Lease in management's own namespace
+# (runGraphProcessingJobHA: get-or-create, periodic update).
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "create", "update"]
+{{- if .Values.global.waitForDaprConfig.enabled }}
+# Dapr Configurations — the wait-for-dapr-config init container polls for its
+# own pod's Configuration in the pod's namespace with `kubectl get`, in
+# dapr.diagrid.io in a region without dapr.io.
+- apiGroups: ["dapr.io", "dapr.diagrid.io"]
+  resources: ["configurations"]
+  verbs: ["get"]
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "management.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "management.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
   name: {{ include "management.serviceAccountName" . }}
   apiGroup: rbac.authorization.k8s.io

@@ -11,8 +11,8 @@ rules:
 # agent owns the namespace lifecycle. When project.externally_managed_namespaces is
 # true the namespace is pre-provisioned and reaped by an external owner, so the
 # agent needs none of the three.
-# `watch` is required for no-escalation when installing the Dapr chart
-# (dapr-scheduler ClusterRole grants namespaces:{get,list,watch}).
+# `watch` feeds the namespace watch that re-drives a project when its
+# namespace appears (internal/projectnamespace).
 # `patch` is required because the namespace release reconciles an EXISTING project
 # namespace, not just creates a new one: the rendered manifest carries labels, so
 # changing them (or bumping namespaceVersion, which re-reconciles every project)
@@ -27,10 +27,16 @@ rules:
   verbs: ["get", "list", "watch", "create", "delete", "patch"]
   {{- end }}
 
-# Leader-election lease for the agent itself (cra-agent namespace).
+# Leases. The agent's own (partition membership, the infra-install locks and
+# the release-availability publisher) live in its namespace and use get, list,
+# create, update and delete. The rule stays cluster-wide because the charts the
+# agent installs grant leases in namespaces the agent creates at runtime: the
+# CRA chart's Role in every project namespace (get, create, update, delete) and
+# the dapr-operator Role in the Dapr namespace (get, list, watch, create,
+# update), which the agent must hold for no-escalation. Nothing patches a lease.
 - apiGroups: ["coordination.k8s.io"]
   resources: ["leases"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  verbs: ["get", "list", "watch", "create", "update", "delete"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helm installer + dynamic client — cluster-wide because target namespaces
@@ -38,8 +44,8 @@ rules:
 # (the namespace chart is installed from the 'default' Helm namespace).
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Core resources installed by the Dapr, vcluster, OTel collector, Kafka,
-# PostgreSQL, Redis, CRA sidecar, component, and namespace charts. The
+# Core resources installed by the Dapr, OTel collector, Kafka, PostgreSQL,
+# Redis, CRA sidecar, component, and namespace charts. The
 # agent also reads pull secrets / infra passwords from arbitrary namespaces
 # and syncs pull secrets to project namespaces.
 #
@@ -48,21 +54,22 @@ rules:
 # and adding one gated on the feature would be a second rule saying what this
 # one already says.
 #
-# Cluster-wide secrets get/list/watch cannot be narrowed here while the root
-# Dapr install renders dapr-operator-admin, which grants exactly that; the
-# agent must hold it for no-escalation. Narrowing the writes needs a Role bound
-# in each project namespace.
+# Secrets stay cluster-wide because the agent reads them in namespaces it
+# creates at runtime, and the CRA chart's Role grants get on them in every
+# project namespace, which the agent must hold for no-escalation; so does the
+# Dapr operator's per-project ClusterRole the agent binds there (below).
+# Narrowing the writes needs a Role bound in each project namespace.
 - apiGroups: [""]
   resources: ["configmaps", "secrets", "services", "serviceaccounts"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-# Helm --wait polls pod readiness during install/upgrade. The agent never
-# creates pods directly (Deployments/StatefulSets do). `delete` is required
-# for no-escalation when installing the Dapr chart (dapr-operator-admin
-# ClusterRole grants pods:{get,list,watch,delete}).
+# Helm --wait polls pod readiness during install/upgrade, and root Dapr's
+# scheduler and Sentry Roles grant these three in the Dapr namespace, as the
+# Dapr operator's per-project ClusterRole does in each project namespace. The
+# agent never creates or deletes a pod (Deployments/StatefulSets do).
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["get", "list", "watch", "delete"]
+  verbs: ["get", "list", "watch"]
 
 # pods/log is a subresource and must be granted separately. The agent reads
 # pod logs in the on-error handler to surface failure details.
@@ -70,43 +77,40 @@ rules:
   resources: ["pods/log"]
   verbs: ["get"]
 
-# At boot the agent reads the LimitRanges in cra-agent and root-dapr-system to
-# warn when one caps the CPU of the agent or root Dapr (internal/boot/cpulimit.go).
-- apiGroups: [""]
-  resources: ["limitranges"]
-  verbs: ["get", "list"]
-
 {{- if dig "region_usage" "enabled" false .Values.agent.config }}
 # Region CPU-usage collector (pkg/regionusage) lists PodMetrics from the
-# cluster metrics-server (metrics.k8s.io) across all Catalyst-managed namespaces
+# cluster metrics-server (metrics.k8s.io) in the namespaces of the projects
+# placed on this host and in the infra namespaces
 - apiGroups: ["metrics.k8s.io"]
   resources: ["pods"]
   verbs: ["get", "list"]
-# The collector only measures namespaces carrying the cra.diagrid.io/managed
-# marker. ensureNamespace backfills that marker onto pre-existing infra
-# namespaces (root-dapr-system, shared-*, cra-agent) via a merge patch, which
-# needs patch on namespaces
+# The collector finds the infra namespaces by the cra.diagrid.io/managed
+# marker (project namespaces by their placements, not by labels).
+# ensureNamespace backfills that marker onto pre-existing infra namespaces
+# (root-dapr-system, shared-*, cra-agent) via a merge patch, which needs patch
+# on namespaces
 - apiGroups: [""]
   resources: ["namespaces"]
   verbs: ["patch"]
 {{- end }}
 
-# PVCs are touched in two flows:
-#   * teardown — single delete (vcluster handler) and deletecollection by
-#     label selector for dapr-scheduler-server / dapr-placement-server
-#     StatefulSets;
-#   * boot — get on shared-postgresql/data-shared-postgresql-0 to detect a
-#     data directory left behind after a chart uninstall, so the agent can
-#     refuse to seed a fresh admin password against an existing pg_authid
-#     (see internal/infra/postgresql.hasOrphanPVC).
+# PVCs are only read, at boot: get on shared-postgresql/data-shared-postgresql-0
+# detects a data directory left behind after a chart uninstall, so the agent
+# can refuse to seed a fresh admin password against an existing pg_authid (see
+# internal/infra/postgresql.hasOrphanPVC), and likewise get on
+# shared-kafka/data-diagrid-kafka-0 detects diagrid-kafka volumes left behind
+# without their Secret, so the agent never formats a new cluster ID against
+# existing broker data (see internal/infra/kafka.ensureSecret). The agent
+# deletes no PVC.
 - apiGroups: [""]
   resources: ["persistentvolumeclaims"]
-  verbs: ["get", "delete", "deletecollection"]
+  verbs: ["get"]
 
-# Helm emits events during chart operations.
+# The agent writes no events itself. `create` is required for no-escalation
+# when installing the Dapr chart (the dapr-operator Role grants events:create).
 - apiGroups: [""]
   resources: ["events"]
-  verbs: ["create", "patch"]
+  verbs: ["create"]
 
 # Workloads installed by Dapr control plane, OTel collectors, Kafka,
 # PostgreSQL, Redis, and CRA sidecar charts. `deployments` also needs patch
@@ -120,22 +124,6 @@ rules:
   resources: ["replicasets"]
   verbs: ["get", "list", "watch"]
 
-# Finalizer subresources — required for no-escalation when installing the
-# Dapr chart (dapr-operator-admin grants {deployments,statefulsets}/finalizers
-# and services/finalizers with the verbs below).
-- apiGroups: ["apps"]
-  resources: ["deployments/finalizers", "statefulsets/finalizers"]
-  verbs: ["get", "list", "watch", "update"]
-- apiGroups: [""]
-  resources: ["services/finalizers"]
-  verbs: ["get", "list", "watch", "create", "update"]
-
-# TokenReview — required for no-escalation when installing the Dapr chart
-# (dapr-sentry ClusterRole grants tokenreviews:create).
-- apiGroups: ["authentication.k8s.io"]
-  resources: ["tokenreviews"]
-  verbs: ["create"]
-
 # HPA for the CRA sidecar chart.
 - apiGroups: ["autoscaling"]
   resources: ["horizontalpodautoscalers"]
@@ -146,82 +134,73 @@ rules:
   resources: ["poddisruptionbudgets"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-# CronJob/Job for the Dapr jwt-key-rotation chart.
-- apiGroups: ["batch"]
-  resources: ["cronjobs", "jobs"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
 # NetworkPolicies created by the per-project namespace chart.
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-# Per-sidecar Role/RoleBinding (CRA chart) plus ClusterRole/ClusterRoleBinding
-# installed by the Dapr chart and the OTel collectors.
+# The Roles and RoleBindings of the charts the agent installs: one per sidecar
+# (CRA chart), the Dapr chart's in the Dapr namespace, the OTel metrics
+# collector's (pods) and the JWT key-rotation chart's. None of those charts
+# renders a ClusterRole, ClusterRoleBinding or CRD as the agent installs it, so
+# the agent holds nothing on any of them: what the region's Dapr needs
+# cluster-wide, this chart creates (dapr/crds.yaml, dapr/rbac.yaml), and the
+# metrics collector needs nothing cluster-wide (otel/metrics-collector-rbac.yaml).
+#
+# The agent also creates one RoleBinding of its own in each project
+# namespace, in the namespace's release: it binds the dapr-operator
+# ServiceAccount to the Dapr operator's per-project ClusterRole, which this
+# chart creates (dapr/rbac.yaml, catalyst-dapr-operator-project-<release
+# namespace>). Kubernetes lets the agent bind it only because the rules below
+# and above already hold every rule in it (dapr.io get/list/watch, pods
+# get/list/watch, secrets get), so the agent needs no `bind`. Narrowing any of
+# those rules needs a `bind` grant on that one ClusterRole, by resourceNames.
+#
+# A project whose spec has sharedDapr false would run a Dapr of its own,
+# installed with global.rbac.namespaced, whose operator Role lists CRD get and
+# patch, finalizer updates and pod deletes. The agent holds none of those, so
+# it cannot install or upgrade one. The control plane has created every
+# project with shared Dapr since Dapr 1.14, and sets it on every update.
 - apiGroups: ["rbac.authorization.k8s.io"]
-  resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  resources: ["roles", "rolebindings"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
 # Dapr resources: per-project components/configurations/subscriptions/
 # resiliencies/httpendpoints (dapr-component, dapr-resource, and
 # dynamic-artifact-release charts), plus the agent's own
 # createDaprConfiguration in cra-agent. `mcpservers` and
-# `workflowaccesspolicies` are granted to dapr-operator-admin in newer Dapr
-# charts (required for no-escalation).
-- apiGroups: ["dapr.io"]
+# `workflowaccesspolicies` are written the same way, through the dapr-resource
+# chart. dapr.diagrid.io holds the copy of every one of them (CAP-3060): the
+# agent writes both groups whatever
+# agent.config.internal_dapr.prefer_diagrid_api_group says, in the same Helm
+# releases and beside the same direct writes, so one rule covers both.
+- apiGroups: ["dapr.io", "dapr.diagrid.io"]
   resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-# Dapr CRDs: Helm creates them from the Dapr chart's crds/ directory, and
-# ApplyDaprCRDs gets each one and server-side applies (patch) any drift.
-# Nothing in the agent lists, watches, updates or deletes a CRD. The rule
-# cannot carry resourceNames: `create` is never name-restricted, and
-# dapr-operator-admin grants get and patch on every CRD, which the agent must
-# hold unrestricted to satisfy no-escalation.
-- apiGroups: ["apiextensions.k8s.io"]
-  resources: ["customresourcedefinitions"]
-  verbs: ["get", "create", "patch"]
-
-# The agent installs Dapr with the sidecar injector disabled, so no chart it
-# installs renders a webhook configuration. The dapr-injector ClusterRole still
-# grants patch on the dapr-sidecar-injector webhook, which the agent must hold
-# for no-escalation; get and delete let Helm clean up a copy an older release
-# left behind. No other webhook configuration is reachable.
-- apiGroups: ["admissionregistration.k8s.io"]
-  resources: ["mutatingwebhookconfigurations"]
-  resourceNames: ["dapr-sidecar-injector"]
-  verbs: ["get", "patch", "delete"]
-
-# EndpointSlice for the "kubernetes" service in the default namespace is read
-# when building NetworkPolicy rules to allow access to the K8s API server.
-- apiGroups: ["discovery.k8s.io"]
-  resources: ["endpointslices"]
-  verbs: ["get"]
-
-# Upstream kubernetes-sigs/agent-sandbox CRs the gVisor sandbox Provider
-# materializes per-project.
+{{- if dig "sandbox" "enabled" false .Values.agent.config }}
+# Sandboxes. The agent builds the gVisor sandbox Provider only when
+# agent.config.sandbox.enabled (internal/boot: getDefaultSandboxHandleFactory),
+# so neither rule below is reachable without it.
+#
+# Upstream kubernetes-sigs/agent-sandbox CRs the Provider materializes in each
+# project namespace, which the agent creates at runtime, so cluster-wide.
 - apiGroups: ["agents.x-k8s.io"]
   resources: ["sandboxes"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-# Argo CD Applications, read-only (internal/deliveryobservation). The agent
-# reports what the region's Argo CD says it delivered (RFC 0033 §12.1) on its
-# outbound status channel, because the control plane cannot dial into a BYOC or
-# private dedicated region to read it itself. The collector lists; get and watch
-# complete the standard read-only set and expose nothing a list does not
-# already. Nothing in the agent writes an Application. A region with no Argo CD
-# has no Applications and the rule is inert there, so it is ungated.
-- apiGroups: ["argoproj.io"]
-  resources: ["applications"]
-  verbs: ["get", "list", "watch"]
-
-# Cluster-scoped RuntimeClass read access — the gVisor sandbox Provider's
-# Preflight check verifies the configured RuntimeClass is registered
-# before any Sandbox is created. Granted with `get` only (no list/watch)
-# because the agent only ever reads the named class once at boot.
+# Cluster-scoped RuntimeClass read access — the Provider's Preflight check
+# verifies the configured RuntimeClass is registered before any Sandbox is
+# created. Granted with `get` only (no list/watch) because the agent only ever
+# reads the named class once at boot.
 - apiGroups: ["node.k8s.io"]
   resources: ["runtimeclasses"]
   verbs: ["get"]
+{{- end }}
+
+# LimitRanges, batch, the `kubernetes` EndpointSlice and Argo CD Applications
+# are read or written in fixed namespaces only, so they are granted by the
+# Roles in agent/rbac-namespaced.yaml, not here.
 
 {{- $releaseAvailabilityReaders := dig "release_availability" "readers" (list) .Values.agent.config }}
 {{- /* Gated on the publisher being enabled as well as on a reader being named:

@@ -200,3 +200,61 @@ tests:
       - exists:
           path: data["tls.key"]
         template: gateway/tls-secret.yaml
+
+  # A certificate renewed in place (cert-manager, or a replaced secret) has to
+  # reach Envoy without a restart, so the certificate is delivered over
+  # filesystem SDS watching the secret's mount directory.
+  - it: delivers the serving certificate over filesystem SDS that watches the mount
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.existingSecret: "my-existing-tls-secret"
+    asserts:
+      - matchRegex:
+          path: data["gateway-tls-sds.yaml"]
+          pattern: 'name: gateway_tls_cert'
+        template: gateway/configmap.yaml
+      - matchRegex:
+          path: data["gateway-tls-sds.yaml"]
+          pattern: 'filename: /etc/ssl/certs/tls\.crt'
+        template: gateway/configmap.yaml
+      - matchRegex:
+          path: data["gateway-tls-sds.yaml"]
+          pattern: 'watched_directory:\s+path: /etc/ssl/certs'
+        template: gateway/configmap.yaml
+      # The gateway sends the SDS listener only to an Envoy that says it has
+      # the file, which the bootstrap from this same ConfigMap does.
+      - matchRegex:
+          path: data["bootstrap-envoy.yaml"]
+          pattern: 'node:\s+metadata:\s+gateway_tls_sds: true'
+        template: gateway/configmap.yaml
+
+  - it: SDS file follows custom key names in the secret
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.existingSecret: "my-existing-tls-secret"
+      gateway.tls.certificates.certFile: server.crt
+      gateway.tls.certificates.keyFile: server.key
+    asserts:
+      - matchRegex:
+          path: data["gateway-tls-sds.yaml"]
+          pattern: 'filename: /etc/ssl/certs/server\.crt'
+        template: gateway/configmap.yaml
+      - matchRegex:
+          path: data["gateway-tls-sds.yaml"]
+          pattern: 'filename: /etc/ssl/certs/server\.key'
+        template: gateway/configmap.yaml
+
+  - it: renders no SDS file or node metadata without TLS
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: false
+    asserts:
+      - notExists:
+          path: data["gateway-tls-sds.yaml"]
+        template: gateway/configmap.yaml
+      - notMatchRegex:
+          path: data["bootstrap-envoy.yaml"]
+          pattern: 'gateway_tls_sds'
+        template: gateway/configmap.yaml

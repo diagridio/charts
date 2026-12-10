@@ -132,7 +132,7 @@ Calculate GoLang GOMEMLIMIT From .Values.Resources.Limit.Memory provided as argu
 {{-     if .golimit.override }}
 {{-         .golimit.override }}
 {{-     else }}
-{{-         $golangMemPerc := default .golimit.percent 90 | int64 }}
+{{-         $golangMemPerc := default 90 .golimit.percent | int64 }}
 {{-         with .limits }}
 {{-             if .memory }}
 {{-                 include "catalyst.convertToBinaryPrefixFromK8S" (dict "memory" .memory "percentage" $golangMemPerc)}}
@@ -279,17 +279,33 @@ This helper extracts the repository:tag portion and prepends the new registry.
 {{- end -}}
 
 {{/*
+catalyst.daprIODisabled is "true" when the region runs without the dapr.io API
+group (agent.config.internal_dapr.disable_dapr_io_api_group, CAP-3083), and
+empty otherwise. The setting is fixed when the region is first installed: the
+agent refuses to start if it changes.
+Usage: {{- if include "catalyst.daprIODisabled" . }}
+*/}}
+{{- define "catalyst.daprIODisabled" -}}
+{{- if eq (toString (dig "agent" "config" "internal_dapr" "disable_dapr_io_api_group" false .Values.AsMap)) "true" -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 Init container that blocks until the named Dapr Configuration CR exists in
 the pod's namespace. Used by management/gateway/gateway-controlplane pods to
 avoid crash-looping during the window between pod start and the cra-agent
 creating their Configuration CR (the agent installs root-dapr-system and
 joins the region before it can compute the trust domain and create the CRs).
+In a region without dapr.io the agent creates them in dapr.diagrid.io, so it
+waits there.
 
 Usage:
   {{- include "catalyst.waitForDaprConfigInitContainer" (dict "configName" "management" "context" .) | nindent 6 }}
 */}}
 {{- define "catalyst.waitForDaprConfigInitContainer" -}}
 {{- $w := .context.Values.global.waitForDaprConfig -}}
+{{- $group := ternary "dapr.diagrid.io" "dapr.io" (eq (include "catalyst.daprIODisabled" .context) "true") -}}
+{{- $resource := printf "configurations.%s" $group -}}
+{{- $kind := printf "Configuration.%s" $group -}}
 {{- if $w.enabled -}}
 - name: wait-for-dapr-config
   image: {{ include "catalyst.image" (dict "image" $w.image "consolidated" nil "global" .context.Values.global.image "context" .context) }}
@@ -301,15 +317,15 @@ Usage:
       set -eu
       cfg="{{ .configName }}"
       deadline=$(( $(date +%s) + ${TIMEOUT_SECONDS} ))
-      echo "waiting for Configuration.dapr.io/${cfg} in namespace ${NAMESPACE} (timeout ${TIMEOUT_SECONDS}s)"
-      while ! kubectl get configurations.dapr.io "${cfg}" -n "${NAMESPACE}" -o name >/dev/null 2>&1; do
+      echo "waiting for {{ $kind }}/${cfg} in namespace ${NAMESPACE} (timeout ${TIMEOUT_SECONDS}s)"
+      while ! kubectl get {{ $resource }} "${cfg}" -n "${NAMESPACE}" -o name >/dev/null 2>&1; do
         if [ "$(date +%s)" -ge "${deadline}" ]; then
-          echo "timed out waiting for Configuration.dapr.io/${cfg} in namespace ${NAMESPACE}"
+          echo "timed out waiting for {{ $kind }}/${cfg} in namespace ${NAMESPACE}"
           exit 1
         fi
         sleep "${POLL_INTERVAL_SECONDS}"
       done
-      echo "Configuration.dapr.io/${cfg} present, continuing"
+      echo "{{ $kind }}/${cfg} present, continuing"
   env:
     - name: NAMESPACE
       valueFrom:
@@ -455,6 +471,60 @@ Both services require sentry and correct secrets provider configuration.
 {{- end -}}
 
 {{/*
+catalyst.secretsPostgresqlConfig — the secrets_postgresql block the agent,
+Management and gateway ConfigMaps carry, or {} when they carry none.
+
+With an existingSecret the provider's settings arrive as environment variables
+from that Secret instead, so only use_global is rendered here. use_global is
+rendered only when true, so a values file that does not set it renders exactly
+as it did before the key existed. Which connection wins, an explicit one or
+use_global, is decided by each process at startup
+(secrets_postgresql_config.Config.ResolveConnection): the chart cannot see which
+keys the existingSecret holds.
+*/}}
+{{- define "catalyst.secretsPostgresqlConfig" -}}
+{{- $pg := .Values.global.secrets.postgresql -}}
+{{- $out := dict -}}
+{{- if eq .Values.global.secrets.provider "postgresql" -}}
+  {{- if not $pg.existingSecret -}}
+    {{- $out = omit $pg "use_global" -}}
+  {{- end -}}
+  {{- if $pg.use_global -}}
+    {{- $_ := set $out "use_global" true -}}
+  {{- end -}}
+{{- end -}}
+{{- $out | toYaml -}}
+{{- end -}}
+
+{{/*
+catalyst.secretsPostgresqlRoleConnectionEnv — the environment variable that
+hands Management and the gateway the connection to the secrets database when
+the PostgreSQL secrets provider reuses the region's PostgreSQL (use_global), or
+nothing when it does not. The agent creates that database and a role limited to
+it, then writes the role's connection to the catalyst-secrets-postgresql Secret
+(secrets_postgresql_config.GlobalConnectionSecretName), so neither process holds
+the region's master credentials for it.
+
+An inline connection_string wins over use_global, so then there is nothing to
+read. With an existingSecret the chart cannot see whether it holds a
+connection_string, so the reference is optional: the agent writes the Secret
+only when use_global applies, and the process decides at startup
+(secrets_postgresql_config.Config.ResolveConnection). Otherwise it is required,
+so the pod waits for the agent to write the Secret instead of starting without.
+*/}}
+{{- define "catalyst.secretsPostgresqlRoleConnectionEnv" -}}
+{{- $pg := .Values.global.secrets.postgresql -}}
+{{- if and (eq .Values.global.secrets.provider "postgresql") $pg.use_global (or $pg.existingSecret (not $pg.connection_string)) -}}
+- name: SECRETS_POSTGRESQL_ROLE_CONNECTION_STRING
+  valueFrom:
+    secretKeyRef:
+      name: catalyst-secrets-postgresql
+      key: connection_string
+      optional: {{ not (empty $pg.existingSecret) }}
+{{- end -}}
+{{- end -}}
+
+{{/*
 catalyst.resolvedInfra — single source of truth translating the user-facing
 global.postgresql / global.kafka / scheduler value surface into the canonical
 agent config vocabulary (project.default_managed_*_type, external/selfhosted
@@ -494,6 +564,8 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
 {{- $ssType := "" -}}
 {{- $ssSelfhosted := dict -}}
 {{- $ssExternal := dict -}}
+{{- $ssShards := dict -}}
+{{- $gShards := dig "shards" "workflows" dict $gpg -}}
 {{- $legacySSType := $project.default_managed_state_store_type | default "" -}}
 {{- $legacyExtPg := dig "external_postgresql" dict $project -}}
 {{- if or (ne $legacySSType "") (dig "enabled" false $legacyExtPg) -}}
@@ -505,10 +577,16 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
 {{- else if dig "create" true $gpg -}}
   {{- $ssType = "postgresql-shared-selfhosted" -}}
   {{- $ssSelfhosted = dig "selfhosted" dict $gpg -}}
+  {{- if gt (int (dig "count" 0 $gShards)) 1 -}}
+    {{- $ssShards = dict "count" (int (dig "count" 0 $gShards)) -}}
+  {{- end -}}
 {{- else -}}
   {{- $ssType = "postgresql-shared-external" -}}
   {{- $ssExternal = deepCopy (dig "external" dict $gpg) -}}
   {{- $_ := set $ssExternal "enabled" true -}}
+  {{- if dig "external" list $gShards -}}
+    {{- $ssShards = dict "external" (dig "external" list $gShards) -}}
+  {{- end -}}
 {{- end -}}
 {{- /* ---------- Scheduler ---------- */ -}}
 {{- $schedBackend := $sched.backend_type | default "" -}}
@@ -569,7 +647,7 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
   {{- $_ := set $rExternal "enabled" true -}}
 {{- end -}}
 {{- $out := dict
-    "stateStore" (dict "type" $ssType "selfhosted" $ssSelfhosted "external" $ssExternal)
+    "stateStore" (dict "type" $ssType "selfhosted" $ssSelfhosted "external" $ssExternal "workflowStateShards" $ssShards)
     "scheduler" (dict "backend_type" $outBackend "managed_postgresql" $outManaged "external_postgresql" $outExternal)
     "pubsub" (dict "type" $psType "selfhosted" $psSelfhosted "external" $psExternal)
     "redis" (dict "type" $rType "selfhosted" $rSelfhosted "external" $rExternal)
@@ -589,6 +667,18 @@ so operators get the error at `helm template` time rather than a CrashLoop later
        run when the state store is disabled (mirrors config.go). */ -}}
 {{- if and (eq $r.scheduler.backend_type "managed-postgresql") (eq $r.stateStore.type "postgresql-shared-disabled") -}}
   {{- fail "A Postgres scheduler that reuses the managed state store (scheduler.backend_type: postgresql, postgresql.use_global: true) is incompatible with global.postgresql.disabled: true. Either enable Postgres (global.postgresql.disabled: false), use a dedicated external scheduler DB (postgresql.use_global: false), or switch to scheduler.backend_type: etcd." -}}
+{{- end -}}
+{{- /* Workflow state shards extend the managed state store of the same kind
+       (mirrors project/workflowshards.go). */ -}}
+{{- $gShards := dig "postgresql" "shards" "workflows" dict (.Values.global | default dict) -}}
+{{- if and (gt (int (dig "count" 0 $gShards)) 1) (ne $r.stateStore.type "postgresql-shared-selfhosted") -}}
+  {{- fail "global.postgresql.shards.workflows.count creates self-hosted PostgreSQL shards, which needs the self-hosted state store (global.postgresql.create: true). With an external state store, list the shard servers in global.postgresql.shards.workflows.external." -}}
+{{- end -}}
+{{- if and (dig "external" list $gShards) (ne $r.stateStore.type "postgresql-shared-external") -}}
+  {{- fail "global.postgresql.shards.workflows.external lists external PostgreSQL shards, which needs the external state store (global.postgresql.create: false). With the self-hosted state store, set global.postgresql.shards.workflows.count." -}}
+{{- end -}}
+{{- if and (eq .Values.global.secrets.provider "postgresql") (dig "postgresql" "use_global" false .Values.global.secrets) (eq $r.stateStore.type "postgresql-shared-disabled") -}}
+  {{- fail "global.secrets.postgresql.use_global: true keeps secrets in the region's PostgreSQL, which global.postgresql.disabled: true turns off. Either enable it (global.postgresql.disabled: false), or set use_global: false and give the provider its own database (global.secrets.postgresql.connection_string or existingSecret)." -}}
 {{- end -}}
 {{- /* External state store must be enabled (mirrors config.go:279). The deeper
        connection validation (host/secret/aws_auth) stays with the agent, as it
@@ -799,7 +889,7 @@ one of their names.
 {{- $releases := dict
       "dapr" (list "dapr" "dapr-ext" "jwt-key-rotation")
       "postgresql" (list "shared-postgresql")
-      "kafka" (list "shared-kafka")
+      "kafka" (list "shared-kafka" "diagrid-kafka")
       "redis" (list "shared-ratelimit-redis" "shared-ratelimit-rls") -}}
 {{- range $name, $names := $releases -}}
 {{- $ns := include "catalyst.namespacesValue" (list $ $name) -}}

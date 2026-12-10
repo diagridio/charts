@@ -394,3 +394,83 @@ tests:
           path: data["config.yaml"]
           pattern: "extended_configuration: shared_preload_libraries = 'pgaudit,pg_stat_statements'"
         template: agent/configmap.yaml
+
+  # ---------------------------------------------------------------------------
+  # Workflow state shards (global.postgresql.shards.workflows): off by
+  # default, so the agent config carries nothing; count spreads new projects'
+  # workflow state over self-hosted instances, external over listed servers.
+  # ---------------------------------------------------------------------------
+  - it: workflow state shards are off by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards"
+        template: agent/configmap.yaml
+
+  - it: a count of 1 shards nothing
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflows.count: 1
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards"
+        template: agent/configmap.yaml
+
+  - it: count creates self-hosted shards
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflows.count: 3
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards:\\n\\s+workflows:\\n\\s+count: 3"
+        template: agent/configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "default_managed_state_store_type: postgresql-shared-selfhosted"
+        template: agent/configmap.yaml
+
+  - it: external lists external shard servers
+    set:
+      join_token: "test-token"
+      global.postgresql.create: false
+      global.postgresql.external.existing_secret_name: catalyst-postgres
+      global.postgresql.external.existing_secret_namespace: catalyst
+      global.postgresql.shards.workflows.external:
+        - name: shard-1
+          auth_type: connectionString
+          existing_secret_name: catalyst-postgres-shard-1
+          existing_secret_namespace: catalyst
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards:\\n\\s+workflows:\\n\\s+external:\\n\\s+- auth_type: connectionString\\n\\s+existing_secret_name: catalyst-postgres-shard-1\\n\\s+existing_secret_namespace: catalyst\\n\\s+name: shard-1"
+        template: agent/configmap.yaml
+
+  - it: count with an external state store is refused
+    set:
+      join_token: "test-token"
+      global.postgresql.create: false
+      global.postgresql.external.existing_secret_name: catalyst-postgres
+      global.postgresql.external.existing_secret_namespace: catalyst
+      global.postgresql.shards.workflows.count: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: "shards.workflows.count creates self-hosted PostgreSQL shards"
+        # helm-unittest reports the failure on management's ConfigMap
+        template: management/configmap.yaml
+
+  - it: external shards with the self-hosted state store are refused
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflows.external:
+        - name: shard-1
+          auth_type: connectionString
+    asserts:
+      - failedTemplate:
+          errorPattern: "shards.workflows.external lists external PostgreSQL shards"
+        # helm-unittest reports the failure on management's ConfigMap
+        template: management/configmap.yaml

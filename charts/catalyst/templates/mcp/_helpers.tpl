@@ -80,6 +80,16 @@ mcp.baseUrl overrides it verbatim when set.
 {{- end -}}
 
 {{/*
+Non-empty when mcp.extraArgs turns on --edge-auth-obo, matched with the same
+pattern values.schema.json uses to require the audience check for it.
+*/}}
+{{- define "mcp.edgeAuthOBO" -}}
+{{- range .Values.mcp.extraArgs -}}
+{{- if regexMatch "^--?edge-auth-obo(=(1|t|T|true|TRUE|True))?$" (toString .) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Validate mcp values
 */}}
 {{- define "mcp.validateValues" -}}

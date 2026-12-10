@@ -1,0 +1,31 @@
+suite: Test Piko proxy timeouts
+templates:
+  - piko/configmap.yaml
+set:
+  join_token: "test-token"
+tests:
+  # Piko's own 10s write timeout dropped any tunnelled app call that took
+  # longer (CAP-2931), so the chart always sets both.
+  - it: sets the proxy and write timeouts by default
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: "(?m)^proxy:\\n  timeout: 5m\\n  http:\\n    write_timeout: 5m10s$"
+
+  - it: uses the configured timeouts
+    set:
+      piko.server.proxyTimeout: 2m
+      piko.server.httpWriteTimeout: 2m10s
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: "(?m)^  timeout: 2m$"
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: "(?m)^    write_timeout: 2m10s$"
+
+  - it: keeps the cluster join
+    asserts:
+      - matchRegex:
+          path: data["server.yaml"]
+          pattern: "(?m)^cluster:\\n  node_id_prefix: \\$\\{POD_NAME\\}-\\n  join:\\n    - diagrid-piko$"

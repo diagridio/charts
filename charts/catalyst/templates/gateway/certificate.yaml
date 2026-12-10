@@ -1,0 +1,77 @@
+{{- /*
+The gateway's certificate, issued by cert-manager when gateway.tls.source is
+selfSigned or issuer. cert-manager writes it to the secret the gateway mounts
+and renews it in place; the gateway reloads it without a restart.
+*/ -}}
+{{- $source := include "gateway.tlsSource" . -}}
+{{- /* gateway.tlsSource has already failed if tls is not enabled. */ -}}
+{{- if ne $source "secret" }}
+{{- $tls := .Values.gateway.tls }}
+{{- $caName := printf "%s-gateway-ca" .Release.Name }}
+{{- $bootstrapName := printf "%s-gateway-selfsigned" .Release.Name }}
+{{- if eq $source "selfSigned" }}
+# Bootstraps the CA below and signs nothing else.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $bootstrapName }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  selfSigned: {}
+---
+# The region's private CA. Clients trust it, so it is long-lived and keeps its
+# key when renewed: a renewal never invalidates a trust store that holds it.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $caName }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  isCA: true
+  commonName: {{ $caName }}
+  secretName: {{ $caName }}
+  duration: {{ $tls.selfSigned.caDuration }}
+  renewBefore: {{ $tls.selfSigned.caRenewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    name: {{ $bootstrapName }}
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $caName }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  ca:
+    secretName: {{ $caName }}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ printf "%s-gateway-tls" .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  secretName: {{ include "gateway.tlsSecretName" . }}
+  dnsNames:
+    {{- toYaml $tls.dnsNames | nindent 4 }}
+  duration: {{ $tls.duration }}
+  renewBefore: {{ $tls.renewBefore }}
+  privateKey:
+    rotationPolicy: Always
+  issuerRef:
+    {{- if eq $source "selfSigned" }}
+    name: {{ $caName }}
+    kind: Issuer
+    group: cert-manager.io
+    {{- else }}
+    name: {{ $tls.issuerRef.name }}
+    kind: {{ $tls.issuerRef.kind | default "ClusterIssuer" }}
+    group: {{ $tls.issuerRef.group | default "cert-manager.io" }}
+    {{- end }}
+{{- end }}

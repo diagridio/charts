@@ -18,6 +18,24 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: "bootstrap_issuers: \\[\\]"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "skip_region_org_check_issuers: \\[\\]"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "mcp_audience_check_enabled: false"
+
+  - it: propagates the self-hosted region org check opt-out
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.skip_region_org_check_issuers:
+        - https://dex.example.com
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "skip_region_org_check_issuers:\\s*\\n\\s*- https://dex.example.com"
 
   - it: propagates an overlay that enables mTLS + IdP federation together
     set:
@@ -47,3 +65,24 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: "port: 9091"
+
+  - it: propagates the delegation grant's audience check
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "mcp_audience_check_enabled: true"
+
+  # values.schema.json requires idp_federation_enabled for the check, which is
+  # inert without it. The schema aborts the render before any template runs,
+  # which helm-unittest can only assert with a bare failedTemplate.
+  - it: refuses the audience check without IdP federation
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+    asserts:
+      - failedTemplate: {}

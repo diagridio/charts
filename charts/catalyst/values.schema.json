@@ -198,6 +198,11 @@
                                     "type": "string",
                                     "description": "PostgreSQL connection string: postgres://user:pass@host:5432/db"
                                 },
+                                "use_global": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "Keep the secrets in a db_secrets database of the region's PostgreSQL (global.postgresql) instead of one named by a connection string. An explicit connection_string, inline or in existingSecret, always wins."
+                                },
                                 "max_conns": {
                                     "type": "integer",
                                     "description": "Maximum number of PostgreSQL connections"
@@ -285,6 +290,14 @@
                     "default": "catalyst-cloud.r1.diagrid.io:443",
                     "description": "Global control plane URL"
                 },
+                "control_plane_dial_address": {
+                    "type": "string",
+                    "description": "Where the data plane opens its connection to control_plane_url, as host:port, keeping control_plane_url as the TLS server name and gRPC authority. Set it, to the control plane's one hostname, when the control plane is served on one hostname and publishes no DNS record for control_plane_url. Empty dials control_plane_url."
+                },
+                "external_control_plane_dial_address": {
+                    "type": "string",
+                    "description": "control_plane_dial_address for external_control_plane_url, read only when that is set. Set it to the control plane's one hostname when the data plane runs in the cluster of a control plane served on one hostname."
+                },
                 "control_plane_http_url": {
                     "type": "string",
                     "default": "https://api.r1.diagrid.io",
@@ -349,6 +362,10 @@
                         "remote_endpoint": {
                             "type": "string",
                             "default": "sentry.r1.diagrid.io"
+                        },
+                        "remote_dial_address": {
+                            "type": "string",
+                            "description": "Where the data plane opens its connection to remote_endpoint, as host:port, keeping remote_endpoint as the TLS server name and gRPC authority. Set it, to the control plane's one hostname, when the control plane is served on one hostname and publishes no DNS record for remote_endpoint. Empty dials remote_endpoint."
                         },
                         "trust_anchors_endpoint": {
                             "type": "string",
@@ -431,6 +448,41 @@
                         "selfhosted": {
                             "type": "object",
                             "description": "Tuning for the self-hosted PostgreSQL (only used when create: true, disabled: false). Maps to agent.config.project.selfhosted_postgresql. Leave empty ({}) for defaults; override subkeys such as persistence_storage_size, persistence_storage_class, node_selector, tolerations, affinity and extended_configuration."
+                        },
+                        "shards": {
+                            "type": "object",
+                            "description": "Spreads a store over more than one PostgreSQL server. Off by default.",
+                            "properties": {
+                                "workflows": {
+                                    "type": "object",
+                                    "description": "Spreads the workflow actor state of every project created from now on over more than one PostgreSQL server; a project keeps the servers it was created with, and shard 0 is always the PostgreSQL above. Off by default. Maps to agent.config.project.postgresql_shards.workflows.",
+                                    "properties": {
+                                        "count": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 64,
+                                            "default": 0,
+                                            "description": "With create: true, the number of self-hosted PostgreSQL instances, the shared one included; the agent creates count-1 more. 0 or 1 is off."
+                                        },
+                                        "external": {
+                                            "type": "array",
+                                            "default": [],
+                                            "description": "With create: false, the servers after the one in .external, in shard order. Each takes a name, which must never change, and the fields of .external.",
+                                            "items": {
+                                                "type": "object",
+                                                "required": [
+                                                    "name"
+                                                ],
+                                                "properties": {
+                                                    "name": {
+                                                        "type": "string"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         },
                         "external": {
                             "type": "object",
@@ -582,7 +634,7 @@
                     "properties": {
                         "llm": {
                             "type": "object",
-                            "description": "Model provider credential for the assistant running in this region.",
+                            "description": "Model provider credential for the assistant running in this region, and optionally the model deployment it is for. Without apiType, endpoint and model this is an OpenAI API key.",
                             "properties": {
                                 "apiKey": {
                                     "type": "string",
@@ -602,6 +654,27 @@
                                             "description": "Key within that Secret holding the credential"
                                         }
                                     }
+                                },
+                                "apiType": {
+                                    "type": "string",
+                                    "enum": ["", "openai", "azure"],
+                                    "description": "The model API: openai, or azure for Azure OpenAI and Microsoft Foundry, which needs endpoint and apiVersion. Empty keeps the control plane's. Private regions only."
+                                },
+                                "endpoint": {
+                                    "type": "string",
+                                    "description": "The provider's base URL, for Azure https://<resource>.openai.azure.com/. Empty keeps the control plane's."
+                                },
+                                "apiVersion": {
+                                    "type": "string",
+                                    "description": "The Azure OpenAI API version, such as 2025-04-01-preview."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "The model name, or for Azure the deployment name. Empty keeps the control plane's."
+                                },
+                                "useResponsesAPI": {
+                                    "type": ["boolean", "null"],
+                                    "description": "Use OpenAI's Responses API instead of Chat Completions. Unset keeps the default: on for OpenAI, off for Azure, where it is not supported."
                                 }
                             }
                         }
@@ -768,9 +841,33 @@
                                     "type": "boolean",
                                     "description": "Run root Dapr's operator, sentry and placement with one replica each instead of three. For evaluation regions."
                                 },
+                                "prefer_diagrid_api_group": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "Have the Catalyst operator and Management also read the Catalyst Dapr resources from dapr.diagrid.io, preferring that copy over dapr.io when a name exists in both. The agent writes both groups either way, so turning it off is safe."
+                                },
+                                "disable_dapr_io_api_group": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "Run the region without the dapr.io API group, so it can share a cluster with an open-source Dapr: only the dapr.diagrid.io CRDs are rendered, and the Catalyst Dapr resources are written and read only there. Set it at first install; the agent refuses to start if it changes afterwards. Needs the Catalyst operator."
+                                },
+                                "operator": {
+                                    "type": "object",
+                                    "properties": {
+                                        "catalyst_operator": {
+                                            "type": "boolean",
+                                            "description": "Run the region's Dapr operator from the Catalyst operator in the consolidated image, which reads only in project namespaces. false runs the Dapr fork's operator. Needs global.consolidated_image.enabled."
+                                        },
+                                        "read_secrets": {
+                                            "type": "boolean",
+                                            "default": true,
+                                            "description": "Whether the region's Dapr operator may read Kubernetes Secrets. With false, Diagrid-managed state stores and pub/subs never fall back to a Kubernetes Secret, so they fail while management lacks the API to write their credentials and in a region whose secrets provider gives projects no managed store (inmemory). A region in a region group needs true."
+                                        }
+                                    }
+                                },
                                 "root_dapr_priority_class_name": {
                                     "$ref": "#/definitions/priorityClassName",
-                                    "description": "PriorityClass for the root Dapr control plane in root-dapr-system (sentry, operator, placement, scheduler). Per-project Dapr never gets it. The class must already exist."
+                                    "description": "PriorityClass for the root Dapr control plane in root-dapr-system (sentry, operator, placement, scheduler). The class must already exist."
                                 },
                                 "sentry": {
                                     "type": "object",
@@ -803,6 +900,17 @@
                                                     "default": [],
                                                     "description": "Issuers dp Sentry pre-warms JWKS for on startup; each must exactly match an IDPFederation's iss. Empty = no pre-warm; federations still work, first-request cold."
                                                 },
+                                                "skip_region_org_check_issuers": {
+                                                    "type": "array",
+                                                    "items": {"type": "string"},
+                                                    "default": [],
+                                                    "description": "Self-hosted only: sign-in issuers whose users' tokens a private region's dp Sentry accepts without the per-organization roles claim proving membership of the region's organization. List the install's own sign-in provider (admingrid.auth.oidc.issuerUrl), which adds no such claim. Each entry must exactly match the token's iss."
+                                                },
+                                                "mcp_audience_check_enabled": {
+                                                    "type": "boolean",
+                                                    "default": false,
+                                                    "description": "Whether dp Sentry's on-behalf-of delegation grant refuses a credential unless its audience is in a project's namespace and names a known MCPServer of that project. dp Sentry stays not-ready until its MCPServer and ProjectPlacement caches have synced. Requires idp_federation_enabled."
+                                                },
                                                 "mtls": {
                                                     "type": "object",
                                                     "description": "SPIFFE-mTLS listener serving /token grants.",
@@ -826,6 +934,11 @@
                                                 },
                                                 {
                                                     "if": {"properties": {"mtls": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]}}, "required": ["mtls"]},
+                                                    "then": {"properties": {"idp_federation_enabled": {"const": true}}, "required": ["idp_federation_enabled"]}
+                                                },
+                                                {
+                                                    "description": "mcp_audience_check_enabled requires idp_federation_enabled: the agent activates the dp Sentry provider the delegation grant runs in only with federation on, so without it the check would look set and do nothing.",
+                                                    "if": {"properties": {"mcp_audience_check_enabled": {"const": true}}, "required": ["mcp_audience_check_enabled"]},
                                                     "then": {"properties": {"idp_federation_enabled": {"const": true}}, "required": ["idp_federation_enabled"]}
                                                 }
                                             ]
@@ -943,6 +1056,35 @@
                         "enabled": {
                             "type": "boolean",
                             "default": false
+                        },
+                        "source": {
+                            "type": "string",
+                            "enum": ["secret", "selfSigned", "issuer"],
+                            "default": "secret",
+                            "description": "Where the gateway certificate comes from"
+                        },
+                        "dnsNames": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Names the cert-manager-issued certificate covers"
+                        },
+                        "issuerRef": {
+                            "type": "object",
+                            "description": "cert-manager Issuer or ClusterIssuer, for source issuer",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "kind": {"type": "string", "enum": ["Issuer", "ClusterIssuer"]},
+                                "group": {"type": "string"}
+                            }
+                        },
+                        "duration": {"type": "string"},
+                        "renewBefore": {"type": "string"},
+                        "selfSigned": {
+                            "type": "object",
+                            "properties": {
+                                "caDuration": {"type": "string"},
+                                "caRenewBefore": {"type": "string"}
+                            }
                         },
                         "existingSecret": {
                             "type": "string",
@@ -1080,6 +1222,34 @@
                         },
                         "priorityClassName": {
                             "$ref": "#/definitions/priorityClassName"
+                        }
+                    }
+                },
+                "clusterLocal": {
+                    "type": "object",
+                    "description": "A plaintext listener that serves App IDs by API token to callers inside the cluster, exposed only on a ClusterIP Service of its own",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Serve the cluster-local listener"
+                        },
+                        "port": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 65535,
+                            "default": 8081,
+                            "description": "Envoy port of the cluster-local listener, and of its Service"
+                        },
+                        "service": {
+                            "type": "object",
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "default": "gateway-envoy-internal",
+                                    "description": "Name of the ClusterIP Service in front of the listener"
+                                }
+                            }
                         }
                     }
                 },
@@ -1230,6 +1400,39 @@
                 }
             }
         },
+        "dapr": {
+            "type": "object",
+            "description": "What the region's Dapr needs cluster-wide, created by this chart: the Dapr CRDs and the Dapr control plane's ClusterRoles",
+            "properties": {
+                "crds": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Install and upgrade the dapr.io CRDs; turn off when another owner in the cluster ships all of them"
+                        },
+                        "exclude": {
+                            "type": ["array", "null"],
+                            "items": {
+                                "type": "string"
+                            },
+                            "default": [],
+                            "description": "Dapr CRDs, by name, that this chart leaves to another owner in the cluster; it installs the rest"
+                        },
+                        "adoption": {
+                            "type": "object",
+                            "description": "Hook that takes over Dapr CRDs created before this chart owned them",
+                            "properties": {
+                                "image": {
+                                    "$ref": "#/definitions/imageSpec"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "networkPolicies": {
             "type": "object",
             "description": "Default-deny + explicit-allow NetworkPolicies for the release namespace and the internal Dapr namespace; requires a NetworkPolicy-enforcing CNI",
@@ -1263,6 +1466,17 @@
                             "type": "string",
                             "default": "",
                             "description": "Namespace hosting PostgreSQL; adds an egress allow on 5432, empty omits the rule"
+                        }
+                    }
+                },
+                "controlPlane": {
+                    "type": "object",
+                    "description": "A control plane in this cluster",
+                    "properties": {
+                        "namespace": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Namespace of a control plane in this cluster; the release namespace and the Dapr namespace's Sentry may reach every pod in it. Empty reaches the control plane by its public hostnames only"
                         }
                     }
                 },
@@ -1520,6 +1734,13 @@
             }
         }
     },
+    "allOf": [
+        {
+            "description": "catalyst-mcp's --edge-auth-obo requires agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled. catalyst-mcp accepts a delegated credential for any audience namespace but the region's and Kubernetes' own, and only the dp Sentry's audience check confirms that namespace is a project's and the audience names a known App ID or MCPServer of it. Only when mcp.enabled: with catalyst-mcp not installed, its extraArgs reach nothing.",
+            "if": {"properties": {"mcp": {"properties": {"enabled": {"const": true}, "extraArgs": {"contains": {"type": "string", "pattern": "^--?edge-auth-obo(=(1|t|T|true|TRUE|True))?$"}}}, "required": ["enabled", "extraArgs"]}}, "required": ["mcp"]},
+            "then": {"properties": {"agent": {"properties": {"config": {"properties": {"internal_dapr": {"properties": {"sentry": {"properties": {"oidc": {"properties": {"mcp_audience_check_enabled": {"const": true}}, "required": ["mcp_audience_check_enabled"]}}, "required": ["oidc"]}}, "required": ["sentry"]}}, "required": ["internal_dapr"]}}, "required": ["config"]}}, "required": ["agent"]}
+        }
+    ],
     "definitions": {
         "priorityClassName": {
             "type": "string",

@@ -2,11 +2,35 @@
 {{- $configMap := deepCopy .Values.management.config -}}
 {{- $_ := set $configMap "control_plane_namespace" .Values.global.control_plane_namespace -}}
 {{- $_ := set $configMap "control_plane_url" .Values.global.control_plane_url -}}
+{{- with .Values.global.control_plane_dial_address -}}
+  {{- $_ := set $configMap "control_plane_dial_address" . -}}
+{{- end -}}
 {{- $_ := set $configMap "control_plane_http_url" .Values.global.control_plane_http_url -}}
 {{- /* The deployment-wide skip-verify switch only ever loosens a per-endpoint flag. */ -}}
 {{- $insecureSkipVerify := eq (include "catalyst.tls.insecureSkipVerify" .) "true" -}}
 {{- $_ := set $configMap "control_plane_http_insecure" (or $insecureSkipVerify .Values.global.control_plane_http_insecure) -}}
 {{- $_ := set $configMap "sentry" (include "catalyst.sentryConfig" . | fromYaml) -}}
+{{- /* Which API group management reads the Catalyst Dapr resources from. The
+       agent hands the same chart value to root Dapr's Catalyst operator, so
+       the two readers never disagree; management.config cannot override it. */ -}}
+{{- $_ := set $configMap "prefer_diagrid_api_group" (eq (toString (dig "agent" "config" "internal_dapr" "prefer_diagrid_api_group" false .Values.AsMap)) "true") -}}
+{{- $_ := set $configMap "disable_dapr_io_api_group" (eq (include "catalyst.daprIODisabled" .) "true") -}}
+{{- /* The region dp Sentry's mTLS OIDC listener, where management exchanges a
+       bearer token from an issuer other than the controlplane's. It is on
+       under the switches the agent gives sidecars the listener's coordinates
+       under (agent.config.internal_dapr.sentry.oidc), at the host of the
+       Sentry management takes its own identity from, which is the only CA the
+       listener trusts. An explicit http_server_auth.sentry_oidc_url wins, and
+       none is set with bearer tokens turned off, which management refuses. */ -}}
+{{- $oidc := dig "config" "internal_dapr" "sentry" "oidc" dict .Values.agent -}}
+{{- $httpAuth := $configMap.http_server_auth | default dict -}}
+{{- if and $oidc.enabled $oidc.idp_federation_enabled (dig "mtls" "enabled" false $oidc) (not $httpAuth.sentry_oidc_url) (not $httpAuth.disable_jwt) -}}
+  {{- $oidcPort := int (dig "mtls" "port" 0 $oidc) -}}
+  {{- if le $oidcPort 0 -}}{{- $oidcPort = 9081 -}}{{- end -}}
+  {{- $sentryHost := index (splitList ":" $configMap.sentry.endpoint) 0 -}}
+  {{- $_ := set $httpAuth "sentry_oidc_url" (printf "https://%s:%d" $sentryHost $oidcPort) -}}
+  {{- $_ := set $configMap "http_server_auth" $httpAuth -}}
+{{- end -}}
 {{- /* Remaining endpoint the switch covers. */ -}}
 {{- if and $insecureSkipVerify (dig "tunnel" "enabled" false $configMap) -}}
   {{- if not $configMap.tunnel.piko -}}{{- $_ := set $configMap.tunnel "piko" dict -}}{{- end -}}
@@ -16,8 +40,8 @@
 {{- $_ := set $configMap "secretsprovider" .Values.global.secrets.provider -}}
 {{- $_ := set $configMap "secrets_redis" .Values.global.secrets.redis -}}
 {{- $_ := set $configMap "secrets_aws_secretmanager" .Values.global.secrets.aws -}}
-{{- if and (eq .Values.global.secrets.provider "postgresql") (not .Values.global.secrets.postgresql.existingSecret) -}}
-  {{- $_ := set $configMap "secrets_postgresql" .Values.global.secrets.postgresql -}}
+{{- with include "catalyst.secretsPostgresqlConfig" . | fromYaml -}}
+  {{- $_ := set $configMap "secrets_postgresql" . -}}
 {{- end -}}
 {{- /* Feature flags come from two surfaces, merged rather than replaced.
 
@@ -132,6 +156,13 @@
       "endpoint" (printf "shared-ratelimit-rls.%s.svc.cluster.local:8081" (include "catalyst.namespacesValue" (list . "redis")))
     ) -}}
 {{- end -}}
+{{- /* Default the workload metrics endpoints to the region's own Dapr
+       scheduler, in the namespace the agent installs Dapr into. */ -}}
+{{- $workloadMetrics := $configMap.workload_metrics | default dict -}}
+{{- if not $workloadMetrics.endpoints -}}
+  {{- $_ := set $workloadMetrics "endpoints" (list (printf "http://dapr-scheduler-headless.%s.svc.cluster.local:9090/metrics/scaling" (include "catalyst.daprNamespace" .))) -}}
+{{- end -}}
+{{- $_ := set $configMap "workload_metrics" $workloadMetrics -}}
 {{- /* Derive the address ranges a customer's own state store, or the secret
        store it reads its credentials from, may not point at. They are the
        agent's blocked_egress list (and the deprecated blocked_cidrs), which the

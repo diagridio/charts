@@ -6,6 +6,15 @@ metadata:
     app: envoy
 data:
   bootstrap-envoy.yaml: |
+    {{- if .Values.gateway.tls.enabled }}
+    # Tells the gateway this Envoy has gateway-tls-sds.yaml, from this same
+    # ConfigMap, so it is sent listeners that load the serving certificate from
+    # that file and reload it when renewed. An Envoy started from an older
+    # ConfigMap lacks both, and keeps the static secret below.
+    node:
+      metadata:
+        gateway_tls_sds: true
+    {{- end }}
     {{- if .Values.gateway.envoy.admin.enabled }}
     admin:
       address:
@@ -57,6 +66,9 @@ data:
 
     static_resources:
       {{- if .Values.gateway.tls.enabled }}
+      # Read once at start. Kept for a gateway-controlplane image that predates
+      # filesystem SDS; a current one points the listener at
+      # gateway-tls-sds.yaml below instead, which reloads a renewed certificate.
       secrets:
         - name: gateway_tls_cert
           tls_certificate:
@@ -183,4 +195,20 @@ data:
           # inotify MOVED_TO that triggers an atomic cert+key reload, no restart.
           watched_directory:
             path: /var/run/secrets/diagrid.io
+  {{- end }}
+  {{- if .Values.gateway.tls.enabled }}
+  gateway-tls-sds.yaml: |
+    resources:
+      - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+        name: gateway_tls_cert
+        tls_certificate:
+          certificate_chain:
+            filename: /etc/ssl/certs/{{ .Values.gateway.tls.certificates.certFile }}
+          private_key:
+            filename: /etc/ssl/certs/{{ .Values.gateway.tls.certificates.keyFile }}
+          # Kubernetes updates a Secret volume by renaming its ..data symlink in
+          # the mount directory, so a renewed certificate (cert-manager, or a
+          # secret you replace) reaches Envoy without a restart.
+          watched_directory:
+            path: /etc/ssl/certs
   {{- end }}

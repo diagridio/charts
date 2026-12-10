@@ -49,6 +49,8 @@ global:
     bitnamiChartRegistry: ""
     bitnamiImageRegistry: ""
     # Empty defers to the agent's built-in defaults.
+    # bitnamiKafkaChartVersion is unused: the agent installs Kafka from a chart
+    # it embeds. Still accepted so existing values keep working.
     bitnamiKafkaChartVersion: ""
     bitnamiPostgresqlChartVersion: ""
     bitnamiRedisChartVersion: ""
@@ -152,6 +154,12 @@ global:
       secondary_key_version: 0
       # PostgreSQL connection string: postgres://user:pass@host:5432/db
       connection_string: ""
+      # use_global keeps the secrets in a db_secrets database of the region's
+      # own PostgreSQL (global.postgresql), so no connection_string is needed.
+      # An explicit connection_string, here or in existingSecret, always wins.
+      # Cannot be combined with global.postgresql.disabled: true. The key
+      # encryption key is still required. See the chart README.
+      use_global: false
       max_conns: 10
       timeout: "10s"
       # AWS KMS fields — required when kek_provider is "awskms"
@@ -224,6 +232,23 @@ global:
   # Global control plane URL
   control_plane_namespace: controlplane
   control_plane_url: catalyst-cloud.r1.diagrid.io:443
+  # Where the data plane opens its connection to control_plane_url, as
+  # host:port. control_plane_url stays the TLS server name and gRPC authority.
+  # Set it to the control plane's one hostname (H:443) when the control plane
+  # is served on one hostname, which passes catalyst-cloud.H through by server
+  # name and publishes no DNS record for it. Unset dials control_plane_url.
+  # control_plane_dial_address: ""
+  # The control plane address the sidecars of external App IDs, which run
+  # outside the region's cluster, send events to. Empty gives them
+  # control_plane_url. Set it to the control plane's public address when
+  # control_plane_url is one only this cluster can resolve, such as a
+  # Service name when the control plane runs in the same cluster.
+  external_control_plane_url: ""
+  # control_plane_dial_address for external_control_plane_url, read only when
+  # that is set. A data plane in the cluster of a control plane served on one
+  # hostname sets it to H:443: its own control_plane_url is a Service name it
+  # dials directly, and external App IDs reach catalyst-cloud.H through H.
+  # external_control_plane_dial_address: ""
   control_plane_http_url: https://api.r1.diagrid.io
   # Turns OFF certificate verification for the control plane's HTTPS API (region
   # join, API-key and JWT auth, the IdP JWKS fetch). Prefer global.trustedCA for
@@ -239,6 +264,10 @@ global:
     # dapr-sentry.<namespace>.svc.cluster.local:443.
     endpoint: dapr-sentry.root-dapr-system.svc.cluster.local:443
     remote_endpoint: sentry.r1.diagrid.io:443
+    # Where the data plane opens its connection to remote_endpoint, as
+    # host:port; see global.control_plane_dial_address. Set it to H:443 for a
+    # control plane served on one hostname. Unset dials remote_endpoint.
+    # remote_dial_address: ""
     remote_namespace: "controlplane"
     trust_anchors_endpoint: https://trust.r1.diagrid.io
     trust_anchors_endpoint_insecure: false
@@ -382,6 +411,25 @@ global:
       # connection_string_password: ""
       disable_tls: false
       max_conns: 2
+    # shards spreads a store over more than one PostgreSQL server.
+    shards:
+      # workflows spreads the workflow actor state of every project
+      # created from now on over more than one PostgreSQL server; a project
+      # keeps the servers it was created with. Shard 0 is always the Postgres
+      # above. Off by default. Maps to agent.config.project.postgresql_shards.workflows.
+      workflows:
+        # With create: true, the number of self-hosted Postgres instances, the
+        # one above included: the agent creates count-1 more beside it, with the
+        # same .selfhosted settings. 0 or 1 is off.
+        count: 0
+        # With create: false, the servers after the one in .external, in shard
+        # order. Each takes a name, which must never change, and the fields of
+        # .external:
+        #   - name: shard-1
+        #     auth_type: connectionString
+        #     existing_secret_name: catalyst-postgres-shard-1
+        #     existing_secret_namespace: catalyst
+        external: []
   # Kafka backs the managed pub/sub. By DEFAULT it is disabled (Catalyst pub/sub
   # is opt-in). Mirrors the Postgres surface for a consistent experience.
   #
@@ -389,7 +437,10 @@ global:
   # agent.config.project.default_managed_pubsub_type (or external_kafka.enabled)
   # is honored verbatim and this block is ignored.
   kafka:
-    # create: true  -> self-hosted Kafka provisioned by Catalyst.
+    # create: true  -> Catalyst runs Kafka for you (the official apache/kafka
+    #                  image in KRaft mode, a StatefulSet in
+    #                  global.namespaces.kafka). For evaluation: production
+    #                  uses your own Kafka (create: false).
     # create: false -> external Kafka you provide (see .external).
     create: false
     # disabled: true turns managed Kafka pub/sub off entirely (the default).
@@ -397,7 +448,18 @@ global:
     disabled: true
     # Tuning for self-hosted Kafka (only when create: true, disabled: false).
     # Maps to agent.config.project.selfhosted_kafka. Leave empty ({}) for
-    # defaults; override any subkey (persistence_storage_size, replica_count).
+    # defaults; override any subkey:
+    #   replica_count: 1                # or 3 and more to survive losing a broker;
+    #                                   # one broker per node, so 3 needs 3 nodes. 2 is refused
+    #   persistence_storage_size: "1Gi"
+    #   persistence_storage_class: ""   # empty uses the cluster default
+    #   resources: {}
+    # replica_count and the two persistence keys only apply when the Kafka is
+    # created; the agent keeps an existing one's.
+    #   migrate: false                  # a region still on the Bitnami Kafka an
+    #                                   # older release installed (shared-kafka)
+    #                                   # keeps it until this is true. Messages
+    #                                   # not yet consumed stay in the old one
     selfhosted: {}
     # Connection details for external Kafka (only when create: false,
     # disabled: false). Maps to agent.config.project.external_kafka
@@ -435,8 +497,8 @@ global:
 #   - Control-plane pods rendered by this chart: agent, management,
 #     gateway.envoy, gateway.controlplane, piko.
 #   - Dapr sidecars the agent provisions per app (see agent.config.sidecar).
-#   - Per-project Dapr control-plane pods and the JWT key-rotation CronJob
-#     (agent.config.internal_dapr).
+#   - The region's shared Dapr control-plane pods and the JWT key-rotation
+#     CronJob (agent.config.internal_dapr).
 #   - Per-project OTel collectors (agent.config.otel).
 #
 # Per-workload overrides take precedence on key collision for nodeSelector/
@@ -485,6 +547,16 @@ agent:
   # Leaving it unset is a normal deployment — a region running no assistant, or
   # one on a model provider that needs no credential.
   #
+  # By default the key must be an OpenAI API key, for the model the control plane
+  # chooses. A private region can instead run the assistant on its own model
+  # deployment, such as Azure OpenAI or Microsoft Foundry, with apiType, endpoint,
+  # apiVersion and model below; the key is then that deployment's. A public
+  # region always runs on Diagrid's model, whatever is set here. In a
+  # self-managed private region, adding the key is the whole setup — once the
+  # agent reports it, the control plane builds the assistant with no step on
+  # Diagrid's side. Setup guide:
+  # https://docs.diagrid.io/operate/platform-operations/diagrid-assistant-private-region/
+  #
   # It is also what the agent REPORTS. At registration it checks that the secret
   # is named, readable, and holds a non-empty value under the named key, and
   # sends the verdict to the control plane, which refuses to build an assistant
@@ -492,8 +564,10 @@ agent:
   # that the assistant was built anyway and its conversation component failed to
   # load on the first question, with nothing said outside this cluster's logs.
   #
-  # The verdict is computed at registration, so a secret created while the agent
-  # is already running is not reported until the agent reconnects or restarts.
+  # The verdict is computed at registration, so a secret created (or filled in)
+  # while the agent is already running is not reported until the agent
+  # reconnects or restarts: restart it. A helm upgrade that sets these values
+  # restarts it already.
   # Rotating the VALUE of an already-named secret needs neither: replace the
   # secret and the assistant picks the new value up on its own, within the
   # agent's drift-reconcile interval (15 minutes by default). Restart the
@@ -509,6 +583,26 @@ agent:
       existingSecret:
         name: ""
         key: "api_key"
+      # Model settings for this region's assistant, each optional: an empty one
+      # keeps the control plane's. Only these values leave the region, never the
+      # key, and they need a key above. The agent reports them when it connects,
+      # and refuses settings the assistant cannot run on: the region is then
+      # reported as unable to host it, and the agent logs why.
+      #
+      # apiType is "openai" or "azure". "azure" serves Azure OpenAI and Microsoft
+      # Foundry, and needs endpoint and apiVersion.
+      apiType: ""
+      # endpoint is the provider's base URL, for Azure
+      # https://<resource>.openai.azure.com/.
+      endpoint: ""
+      # apiVersion is the Azure OpenAI API version, such as "2025-04-01-preview".
+      apiVersion: ""
+      # model is the model name, or for Azure the deployment name.
+      model: ""
+      # useResponsesAPI selects OpenAI's Responses API over Chat Completions.
+      # Unset keeps the default: on for OpenAI, off for Azure, where it is not
+      # supported.
+      useResponsesAPI: null
   logLevel: info
   # This agent config is read directly into the ConfigMap. However,
   # we do apply templating which allows us to provide inline
@@ -644,7 +738,8 @@ agent:
           cidrs:
             - "169.254.0.0/16"
       # allowed_egress is an additive list of egress destinations permitted
-      # from sidecars. Each rule may combine cidrs and namespaces, and may be
+      # from sidecars. Each rule may combine cidrs, namespaces and
+      # namespace_labels (namespaces carrying all of those labels), and may be
       # scoped to specific ports. Use this to reach internal services such as
       # RDS, MSK, or workloads in other namespaces — allow rules win over
       # blocked_egress so you can punch narrow holes through the block list.
@@ -666,12 +761,23 @@ agent:
       #       ports:
       #         - port: 8080
       #           protocol: TCP
+      #     # Every namespace labelled catalyst.diagrid.io/app-callbacks=true,
+      #     # so an app's namespace opts in to its App ID calling it back.
+      #     - name: app-callbacks
+      #       namespace_labels:
+      #         catalyst.diagrid.io/app-callbacks: "true"
       allowed_egress: []
       # allowed_ingress is an additive list of ingress sources permitted into
-      # project namespaces. Each rule may combine cidrs and namespaces, and may
+      # project namespaces. Each rule may combine cidrs, namespaces and namespace_labels, and may
       # be scoped to specific ports. The release namespace (cra-agent by default) and
       # the monitoring namespace are always permitted implicitly — you do not need
       # to list them here.
+      #
+      # A namespace_labels entry here lets the pods of every namespace carrying
+      # those labels into every project namespace, so whoever can label a
+      # namespace can open all projects to it. Prefer namespaces by name here
+      # unless labelling namespaces is restricted to the people who manage
+      # these values.
       #
       # Example:
       #   allowed_ingress:
@@ -691,6 +797,11 @@ agent:
       # kafka-shared-{selfhosted,external,disabled}.
       default_managed_pubsub_type: ""
       default_managed_state_store_type: ""
+      # default_workflow does nothing: the agent ignores it since the vcluster
+      # workflow was removed (CAP-2999). It stays only because the
+      # helm-values-breaking-changes check fails on any removed key. When it is
+      # dropped, keep the agent's AllowUnknownConfigFileKeys entry for it one
+      # more release: a user's own values can still set it.
       default_workflow: namespace
       # sidecar_operations_worker_pool_max_appids_percentage configures a worker pool for operations that deploy appids
       # sidecar operations worker pool capacity will be equal to placement.max_appid_count
@@ -752,7 +863,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"sidecar\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the sidecar image version
-      image_tag: "1.138.0"
+      image_tag: "1.139.0"
       # image_digest pins the sidecar to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -784,6 +895,16 @@ agent:
       #   - key: eks.amazonaws.com/role-arn
       #     value: arn:aws:iam::123456789012:role/my-sidecar-role
       service_account_annotations: []
+      # deployment_name_format chooses how the Deployment, pods and other
+      # objects of each new App ID's sidecar are named:
+      #   release (the default): sidecar-<project-uid>-<appid-uid>
+      #   appid: <appid>-<appid-uid>, e.g. order-processor-14858
+      # The ServiceAccount keeps sidecar-<project-uid>-<appid-uid> either way,
+      # so workload identities bound to it by name keep working. The name is
+      # chosen when the sidecar is first created and never changes, so
+      # changing this setting affects only App IDs created afterwards. See the
+      # README.
+      # deployment_name_format: appid
       # pod_annotations are custom annotations added to every Dapr sidecar pod
       # the agent provisions.
       # pod_annotations:
@@ -843,7 +964,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-otel-collector\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the otel collector image version
-      image_tag: "1.138.0"
+      image_tag: "1.139.0"
       # image_digest pins the otel collector to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -918,7 +1039,7 @@ agent:
     internal_dapr:
       # log_level sets the default log level for all Dapr control-plane components. Can be overridden by individual component settings.
       log_level: info
-      # Scheduling overrides for per-project Dapr control-plane pods (sentry,
+      # Scheduling overrides for the shared Dapr control-plane pods (sentry,
       # scheduler, operator, placement) and the JWT key-rotation CronJob in
       # root-dapr-system. Merged with top-level shared.* and propagated via
       # global.{nodeSelector,tolerations,affinity} on the Dapr Helm chart and
@@ -951,11 +1072,53 @@ agent:
       # development region. guides/resource-requirements.md in the self-hosted
       # bundle has the numbers for both.
       disable_root_dapr_ha: false
+      # prefer_diagrid_api_group says which API group the Catalyst operator
+      # and Management read the Catalyst Dapr resources (Components,
+      # Configurations, Subscriptions and the rest) from:
+      # - false: they read only dapr.io.
+      # - true: they also read dapr.diagrid.io, and that copy wins when a name
+      #   exists in both.
+      # The agent writes both groups either way, so turning it off again, or
+      # rolling the region back, is safe.
+      prefer_diagrid_api_group: false
+      # disable_dapr_io_api_group runs the region without the dapr.io API
+      # group, so it can share a cluster with an open-source Dapr: the chart
+      # renders only the dapr.diagrid.io CRDs, the agent writes the Catalyst
+      # Dapr resources only there, and the Catalyst operator, Management and
+      # root Dapr's Sentry read only there. It overrides
+      # prefer_diagrid_api_group. Set it when the region is first installed;
+      # the agent refuses to start if it changes afterwards. It needs the
+      # Catalyst operator (operator.catalyst_operator).
+      disable_dapr_io_api_group: false
+      operator:
+        # catalyst_operator runs the region's Dapr operator, root Dapr's
+        # dapr-operator Deployment in root-dapr-system, from the Catalyst
+        # operator: /dapr-operator in the consolidated image the agent runs
+        # from. It reads Dapr resources only in project namespaces, through
+        # the RoleBinding the agent creates in each, where the Dapr fork's
+        # operator reads them across the cluster. false runs the fork's
+        # operator, even with an operator image set. The region keeps the
+        # fork operator's cluster-wide ClusterRole either way, so switching
+        # back is a values change. It needs global.consolidated_image.enabled
+        # and a Dapr chart (chart_version above) from
+        # 1.20.0-20261201-catalyst.2 on; otherwise the region runs the fork's
+        # operator. See "Dapr operator" in README.md.
+        catalyst_operator: true
+        # read_secrets says whether the region's Dapr operator may read
+        # Kubernetes Secrets, to resolve a secretKeyRef on a resource that
+        # names no secret store. With false, a Diagrid-managed state store or
+        # pub/sub never falls back to a Kubernetes Secret: it fails instead
+        # while the region's management lacks the API to write its credentials
+        # into the project's managed secret store, in a region whose secrets
+        # provider gives projects no managed store (inmemory), and in every
+        # region of a region group, which needs true. See "Dapr operator Secret
+        # reads" in README.md.
+        read_secrets: true
       # root_dapr_priority_class_name names an existing PriorityClass for the
       # root Dapr control plane in root-dapr-system (sentry, operator,
-      # placement, scheduler). Per-project Dapr is never given it. Unset or
-      # empty leaves the pods at the cluster default priority. Left commented
-      # out so the key only reaches the agent when you set it.
+      # placement, scheduler). Unset or empty leaves the pods at the cluster
+      # default priority. Left commented out so the key only reaches the agent
+      # when you set it.
       # root_dapr_priority_class_name: ""
       sentry_resources:
         limits:
@@ -1002,7 +1165,7 @@ agent:
           registry: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public
           # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
           name: "{{ ternary .Values.global.consolidated_image.repository \"private-sentry\" .Values.global.consolidated_image.enabled }}"
-          tag: "1.138.0"
+          tag: "1.139.0"
           # digest pins the private sentry to an immutable content digest
           # ("sha256:<64 hex>"), which wins over tag. Empty = pin by tag.
           # global.consolidated_image.digest, when set, overrides this.
@@ -1032,6 +1195,18 @@ agent:
           idp_federation_enabled: false
           # Issuers pre-warmed at startup; each must exactly match an IDPFederation iss.
           bootstrap_issuers: []
+          # Self-hosted only. A private region accepts a signed-in user's token
+          # only when its per-organization roles claim shows the user belongs
+          # to the region's organization. Your own sign-in provider adds no such
+          # claim, so list its issuer (admingrid.auth.oidc.issuerUrl) here, or
+          # the region refuses your users' tokens. Each entry must exactly match
+          # the token's iss.
+          skip_region_org_check_issuers: []
+          # Makes the on-behalf-of delegation grant refuse a credential unless
+          # its audience is in a project's namespace and names a known App ID,
+          # Agent or MCP server of that project. Requires idp_federation_enabled.
+          # Required by --edge-auth-obo in mcp.extraArgs.
+          mcp_audience_check_enabled: false
           # SPIFFE-mTLS /token listener.
           mtls:
             enabled: false
@@ -1148,7 +1323,7 @@ agent:
     # Example: "diagrid/cra-agent" or "cra-agent"
     repository: cra-agent
     # tag is the image tag/version to use
-    tag: "1.138.0"
+    tag: "1.139.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1232,6 +1407,18 @@ gateway:
   # terminates TLS and forwards plain HTTP to that port: every request would be
   # redirected back to the proxy.
   plaintextRedirect: false
+  # clusterLocal lets an app in the region's own cluster call its App IDs with
+  # no DNS for the region: on
+  # http://<service.name>.<release namespace>.svc.cluster.local:<port>, with the
+  # App ID's API token, which picks the App ID. The gateway serves this on a
+  # plaintext listener of its own, exposed only by a ClusterIP Service of its
+  # own, never by gateway.envoy.service, so the load balancer cannot reach it.
+  # With networkPolicies.enabled, the port admits only pods in this cluster.
+  clusterLocal:
+    enabled: false
+    port: 8081
+    service:
+      name: gateway-envoy-internal
   # mcpPublicDomain publishes catalyst-mcp on the public dataplane listener at the
   # ABSOLUTE hostname given. Empty — the default — generates no virtual host and no
   # cluster, so the route does not exist and the service stays ClusterIP-only.
@@ -1251,6 +1438,34 @@ gateway:
   mcpPublicDomain: ""
   tls:
     enabled: false
+    # Where the gateway's certificate comes from:
+    #   secret     - you supply it: existingSecret, or the inline cert/key below.
+    #   selfSigned - cert-manager creates a private CA for the region and a
+    #                certificate for dnsNames signed by it. Clients must trust
+    #                the CA, which is in the secret as ca.crt and is handed to
+    #                the region's sidecars for you.
+    #   issuer     - cert-manager issues a certificate for dnsNames from your
+    #                Issuer or ClusterIssuer (issuerRef): ACME, Vault, Venafi or
+    #                your corporate CA.
+    # selfSigned and issuer need cert-manager installed in the cluster. Every
+    # source is reloaded by the gateway without a restart when renewed.
+    source: secret
+    # The names the certificate covers, for source selfSigned or issuer:
+    # the region's wildcard ["*.<region domain>"], or its one hostname.
+    dnsNames: []
+    # For source issuer. kind defaults to ClusterIssuer.
+    issuerRef:
+      name: ""
+      kind: ClusterIssuer
+      group: cert-manager.io
+    # Lifetime of the issued certificate, for source selfSigned or issuer.
+    duration: 2160h # 90 days
+    renewBefore: 720h # 30 days
+    selfSigned:
+      # Lifetime of the region's private CA. It keeps its key when renewed.
+      # caRenewBefore must be shorter than caDuration.
+      caDuration: 87600h # 10 years
+      caRenewBefore: 720h # 30 days
     # Name of a previously created secret containing TLS certificates
     existingSecret: ""
     # TLS certificate configuration
@@ -1262,6 +1477,7 @@ gateway:
       # Optional: Key in the secret that holds the CA certificate that signed the gateway
       # certificate. Set it when a private CA signed it; the agent distributes it to sidecars.
       # Sets agent.config.host.ingress.tls.secret.ca_file when that is unset.
+      # Defaults to ca.crt for source selfSigned.
       caFile: ""
     # Optional: customize the generated secret name
     # secretName: ""
@@ -1283,7 +1499,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: identity-injector
       # tag is the image tag/version to use
-      tag: "1.138.0"
+      tag: "1.139.0"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1440,7 +1656,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: catalyst-gateway
       # tag is the image tag/version to use
-      tag: "1.138.0"
+      tag: "1.139.0"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1492,13 +1708,20 @@ gateway:
     # priorityClassName names an existing PriorityClass for the gateway
     # controlplane pods. Empty leaves it unset. See agent.priorityClassName.
     priorityClassName: ""
+    # Memory grows with the number of project namespaces: the controlplane
+    # watches Services and EndpointSlices in each one.
     resources:
       limits:
         cpu: 100m
-        memory: 100Mi
+        memory: 256Mi
       requests:
         cpu: 50m
-        memory: 50Mi
+        memory: 128Mi
+    # Golang Soft Memory Limit via env var GOMEMLIMIT, so the Go runtime
+    # collects harder near the memory limit instead of being OOMKilled.
+    goSoftLimit:
+      percent: 90
+    #  override: 600MiB  # it will set GOMEMLIMIT to this value. Supported suffixes, if not using a straight bytes number, are B, KiB, MiB, GiB, and TiB.
     config: {}
 #------------------------------------------------------------------------------
 # Management Service Configurations
@@ -1519,6 +1742,13 @@ management:
       # (--token-exchange-url) must list catalyst-mcp-api here, or every management
       # tool answers 401.
       additional_audiences: []
+      # sentry_oidc_url is the region dp Sentry's mTLS OIDC listener, where a
+      # bearer token from an issuer other than the controlplane's is exchanged.
+      # Left unset, it follows agent.config.internal_dapr.sentry.oidc: on when
+      # enabled, idp_federation_enabled and mtls.enabled all are, at the Sentry
+      # endpoint's host on mtls.port. Unset with any of them off refuses such a
+      # token, as before.
+      # sentry_oidc_url: https://dapr-sentry.root-dapr-system.svc.cluster.local:9081
     grpc_server:
       enabled: false
     profiling:
@@ -1528,7 +1758,22 @@ management:
     # e.g. featureflags: {management: {workflow_active_metrics: true}}
     # management.audit_log (default false) records every authenticated call to
     # the region's management API in a signed audit log; off, none is written.
+    # management.workflow_run_owner_filter (default false) shows each caller only
+    # the workflow runs it started and the ones nobody started, unless it is an
+    # admin or an API key; off, every caller sees every run. It needs
+    # http_server_auth.sentry_oidc_url, set or derived: a caller's identity is
+    # what dp Sentry mints for its token, so management will not start without it.
     featureflags: {}
+    # Each App ID's pending and in-flight work, read from the Dapr scheduler's
+    # /metrics/scaling path and streamed to the App ID's sidecar, which starts
+    # and stops serverless workers on it (docs/content/rfc/20261020-app-id-compute.md).
+    # Empty endpoints read the
+    # region's own scheduler in global.namespaces.dapr, through its headless
+    # Service, which resolves to every replica; management adds their values
+    # up.
+    workload_metrics:
+      enabled: false
+      endpoints: []
     # Reverse tunnel to the Piko server, enabling browser/control-plane
     # access to management without a direct inbound route.
     tunnel:
@@ -1564,7 +1809,7 @@ management:
     # Deprecated: This field supports template evaluation for backwards compatibility.
     repository: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-management\" .Values.global.consolidated_image.enabled }}"
     # tag is the image tag/version to use
-    tag: "1.138.0"
+    tag: "1.139.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1802,7 +2047,7 @@ mcp:
     # OpenAPI spec, so this component never uses global.consolidated_image.
     repository: catalyst-mcp
     # tag is the image tag/version to use
-    tag: "1.138.0"
+    tag: "1.139.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1929,6 +2174,17 @@ piko:
     adminPort: 8002
     # -- Specifies the gossip port for inter-node traffic.
     gossipPort: 8003
+    # -- How long Piko waits for a tunnelled app to answer a forwarded
+    # request before it returns 504. Piko's own default is 30s.
+    proxyTimeout: 5m
+    # -- How long Piko's proxy listener may spend writing one response.
+    # Piko's own default is 10s, and on expiry it closes the connection, so
+    # the sidecar saw an EOF and returned 502 for any app call through a
+    # tunnel that took longer (CAP-2931). Keep it above proxyTimeout so a
+    # slow app gets Piko's 504 rather than a dropped connection. Both bound
+    # the call from above only: the App ID's clientTimeoutSeconds (120s by
+    # default) still decides when the sidecar gives up.
+    httpWriteTimeout: 5m10s
   certificates:
     # Currently the internal proxy TLS is not supported because the
     # public key comes from the shared control plane and it's not
@@ -2273,6 +2529,55 @@ cleanup:
     # pullPolicy is the image pull policy
     pullPolicy: IfNotPresent
 #------------------------------------------------------------------------------
+# Dapr
+#------------------------------------------------------------------------------
+# What the region's Dapr needs cluster-wide is created by this chart, at install,
+# so that the agent does not create it at runtime: the dapr.io CRDs (below) and
+# the ClusterRoles and ClusterRoleBindings of the Dapr operator, scheduler and
+# Sentry, named catalyst-dapr-<service>-<release namespace> and always rendered.
+# See "Dapr CRDs and cluster roles" in the README.
+dapr:
+  crds:
+    # enabled installs the Dapr CRDs, in the dapr.io group and in Catalyst's own
+    # dapr.diagrid.io group, and upgrades them with the chart. Turn
+    # it off when something else in the cluster owns all of them: another Helm
+    # release (an open-source Dapr, or another region in the same cluster),
+    # an Argo CD application, or an administrator who installs them
+    # separately. That owner must then ship
+    # the Dapr CRDs of this chart's Dapr version. With it on, an install or
+    # upgrade fails, naming the CRD, if another Helm release or an Argo CD
+    # application owns one that exclude does not name. The CRDs are kept on
+    # uninstall and when this is turned off: deleting a CRD deletes every
+    # resource of its kind.
+    enabled: true
+    # exclude names the Dapr CRDs this chart leaves to another owner in the
+    # cluster, by CRD name (components.dapr.io, components.dapr.diagrid.io), and
+    # it installs the rest. For a cluster where an owner ships only some, such
+    # as the self-hosted control plane's infrastructure chart (its dapr-crds
+    # dependency, which ships only dapr.io CRDs). Name every one that owner
+    # ships: `helm template` and Argo CD cannot see the cluster, so nothing
+    # else keeps two owners apart there.
+    exclude: []
+    # adoption is the pre-install/pre-upgrade hook that takes over Dapr CRDs
+    # that carry no owner, the ones a region's agent created before the chart
+    # owned them. It brings each up to this chart's version and marks it as
+    # this release's, and the next upgrade takes it into the release. It renders
+    # only when the install or upgrade finds such a CRD, so `helm template`
+    # never shows it, and it never touches a CRD exclude names. It exists only
+    # to upgrade from a chart that did not own the Dapr CRDs: remove it once no
+    # supported upgrade starts from one.
+    adoption:
+      # image needs kubectl. The same k8s-tools image the agent's JWT key
+      # rotation job uses (deploy/images/k8s-tools), so a mirror that holds one
+      # holds the other.
+      image:
+        registry: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public
+        repository: k8s-tools
+        tag: "1.0.0"
+        # digest, if set, wins over tag (see global.consolidated_image.digest above).
+        digest: ""
+        pullPolicy: IfNotPresent
+#------------------------------------------------------------------------------
 # System-Namespace NetworkPolicies
 #------------------------------------------------------------------------------
 # Default-deny + explicit-allow NetworkPolicies for the release namespace and
@@ -2300,6 +2605,13 @@ networkPolicies:
   # in use). A Kafka the chart creates (global.kafka.create) gets the same
   # allow on 9092 to global.namespaces.kafka.
   postgres:
+    namespace: ""
+  # controlPlane.namespace is the namespace of a control plane in this cluster,
+  # as the self-hosted colocated profile installs it ("controlplane"). Set, the
+  # release namespace and the Dapr namespace's Sentry may reach every pod in it:
+  # their internet egress leaves out private addresses, which those pods have.
+  # Empty, the control plane is reached by its public hostnames only.
+  controlPlane:
     namespace: ""
   # extraEgress appends namespace-wide egress allows for install-specific
   # private destinations (VNet databases, private endpoints, ...). Each entry:

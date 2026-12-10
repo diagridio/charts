@@ -1,0 +1,81 @@
+suite: Test gateway controlplane GOMEMLIMIT
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+
+tests:
+  - it: should set GOMEMLIMIT to 90% of the memory limit by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "catalyst-gateway-controlplane")].env
+          content:
+            name: GOMEMLIMIT
+            value: 230MiB
+        template: gateway/deployment.yaml
+        documentIndex: 1
+
+  - it: should follow a raised memory limit
+    set:
+      join_token: "test-token"
+      gateway.controlplane.resources.limits.memory: 512Mi
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "catalyst-gateway-controlplane")].env
+          content:
+            name: GOMEMLIMIT
+            value: 460MiB
+        template: gateway/deployment.yaml
+        documentIndex: 1
+
+  - it: should honor goSoftLimit.percent
+    set:
+      join_token: "test-token"
+      gateway.controlplane.goSoftLimit.percent: 50
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "catalyst-gateway-controlplane")].env
+          content:
+            name: GOMEMLIMIT
+            value: 128MiB
+        template: gateway/deployment.yaml
+        documentIndex: 1
+
+  - it: should use the override when set
+    set:
+      join_token: "test-token"
+      gateway.controlplane.goSoftLimit.override: 200MiB
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "catalyst-gateway-controlplane")].env
+          content:
+            name: GOMEMLIMIT
+            value: 200MiB
+        template: gateway/deployment.yaml
+        documentIndex: 1
+
+  - it: should not set GOMEMLIMIT without a memory limit
+    set:
+      join_token: "test-token"
+      gateway.controlplane.resources.limits.memory: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "catalyst-gateway-controlplane")].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+        template: gateway/deployment.yaml
+        documentIndex: 1
+
+  - it: should not set GOMEMLIMIT on envoy
+    set:
+      join_token: "test-token"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "envoy")].env
+          content:
+            name: GOMEMLIMIT
+          any: true
+        template: gateway/deployment.yaml
+        documentIndex: 0

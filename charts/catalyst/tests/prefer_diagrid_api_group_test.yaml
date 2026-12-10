@@ -1,0 +1,56 @@
+suite: Test agent.config.internal_dapr.prefer_diagrid_api_group reaches the agent and Management
+# The agent passes the setting to root Dapr's Catalyst operator; the chart
+# passes the same value to Management, so the two readers serve the same API
+# group (CAP-3060).
+templates:
+  - agent/configmap.yaml
+  - management/configmap.yaml
+
+tests:
+  - it: is off by default for Management
+    set:
+      join_token: "test-token"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^prefer_diagrid_api_group: false$"
+        template: management/configmap.yaml
+
+  - it: is off by default for the agent, under internal_dapr
+    set:
+      join_token: "test-token"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^internal_dapr:\\n(?:  .*\\n)*?  prefer_diagrid_api_group: false$"
+        template: agent/configmap.yaml
+
+  - it: turns on for Management when set
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.prefer_diagrid_api_group: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^prefer_diagrid_api_group: true$"
+        template: management/configmap.yaml
+
+  - it: turns on for the agent when set
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.prefer_diagrid_api_group: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^internal_dapr:\\n(?:  .*\\n)*?  prefer_diagrid_api_group: true$"
+        template: agent/configmap.yaml
+
+  - it: ignores a management.config override, so Management cannot disagree with the operator
+    set:
+      join_token: "test-token"
+      management.config.prefer_diagrid_api_group: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^prefer_diagrid_api_group: false$"
+        template: management/configmap.yaml

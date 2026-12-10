@@ -1,0 +1,1157 @@
+suite: Dapr CRDs and cluster roles
+templates:
+  - dapr/crds.yaml
+  - dapr/crds-adoption.yaml
+  - dapr/rbac.yaml
+release:
+  name: catalyst
+  namespace: cra-agent
+set:
+  join_token: "test-token"
+tests:
+  # ---------------------------------------------------------------------------
+  # CRDs
+  # ---------------------------------------------------------------------------
+  # Every CRD in files/dapr-crds, which make dapr-check holds to the pinned Dapr
+  # fork, then the dapr.diagrid.io copies make dapr-sync generates from them in
+  # files/dapr-diagrid-crds. Naming each one pins the set.
+  - it: renders the seven Dapr CRDs in each of dapr.io and dapr.diagrid.io, kept on uninstall and by Argo CD
+    template: dapr/crds.yaml
+    asserts:
+      - hasDocuments:
+          count: 14
+      - isKind:
+          of: CustomResourceDefinition
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+      - equal:
+          path: metadata.annotations["argocd.argoproj.io/sync-options"]
+          value: Prune=false,Delete=false
+      # Helm stamps its own ownership metadata on what it renders; the chart
+      # adds it only to what the adoption hook applies.
+      - notExists:
+          path: metadata.annotations["meta.helm.sh/release-name"]
+      - equal:
+          path: metadata.name
+          value: components.dapr.io
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: configurations.dapr.io
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: httpendpoints.dapr.io
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: mcpservers.dapr.io
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: resiliencies.dapr.io
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: subscriptions.dapr.io
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: workflowaccesspolicies.dapr.io
+        documentIndex: 6
+      - equal:
+          path: metadata.name
+          value: components.dapr.diagrid.io
+        documentIndex: 7
+      - equal:
+          path: metadata.name
+          value: configurations.dapr.diagrid.io
+        documentIndex: 8
+      - equal:
+          path: metadata.name
+          value: httpendpoints.dapr.diagrid.io
+        documentIndex: 9
+      - equal:
+          path: metadata.name
+          value: mcpservers.dapr.diagrid.io
+        documentIndex: 10
+      - equal:
+          path: metadata.name
+          value: resiliencies.dapr.diagrid.io
+        documentIndex: 11
+      - equal:
+          path: metadata.name
+          value: subscriptions.dapr.diagrid.io
+        documentIndex: 12
+      - equal:
+          path: metadata.name
+          value: workflowaccesspolicies.dapr.diagrid.io
+        documentIndex: 13
+      - equal:
+          path: spec.group
+          value: dapr.io
+        documentIndex: 0
+      - equal:
+          path: spec.group
+          value: dapr.diagrid.io
+        documentIndex: 7
+
+  # The operator lists only v2alpha1 Subscriptions, and the agent writes only
+  # v2alpha1, so the dapr.diagrid.io copy serves that one version and needs no
+  # conversion webhook for a Dapr operator to patch.
+  - it: serves one version of each dapr.diagrid.io CRD, with no conversion webhook
+    template: dapr/crds.yaml
+    documentIndex: 12
+    asserts:
+      - equal:
+          path: spec.group
+          value: dapr.diagrid.io
+      - equal:
+          path: spec.names.kind
+          value: Subscription
+      - lengthEqual:
+          path: spec.versions
+          count: 1
+      - equal:
+          path: spec.versions[0].name
+          value: v2alpha1
+      - equal:
+          path: spec.versions[0].served
+          value: true
+      - equal:
+          path: spec.versions[0].storage
+          value: true
+      - notExists:
+          path: spec.conversion
+
+  - it: renders the CRDs unchanged apart from the chart's annotations
+    template: dapr/crds.yaml
+    documentIndex: 5
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/part-of"]
+          value: dapr
+      - equal:
+          path: spec.conversion.webhook.clientConfig.service
+          value:
+            namespace: replaceme
+            name: dapr-webhook
+            path: /convert
+      - equal:
+          path: spec.versions[0].name
+          value: v1alpha1
+
+  - it: renders no CRDs and no adoption hook with dapr.crds.enabled false
+    set:
+      dapr.crds.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  - it: renders no adoption hook when the render cannot see the cluster
+    template: dapr/crds-adoption.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: keeps rendering a CRD this release already owns
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: &crdScheme
+        "apiextensions.k8s.io/v1/CustomResourceDefinition":
+          gvr:
+            group: apiextensions.k8s.io
+            version: v1
+            resource: customresourcedefinitions
+          namespaced: false
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+    asserts:
+      - hasDocuments:
+          count: 14
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  # A region that owns its dapr.io CRDs gets the dapr.diagrid.io ones on the
+  # upgrade to this chart, before its new agent writes to them.
+  - it: creates the dapr.diagrid.io CRDs on an upgrade of a region that owns its dapr.io ones
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - &ownedCRD
+          apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: configurations.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: httpendpoints.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: mcpservers.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: resiliencies.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: subscriptions.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+        - <<: *ownedCRD
+          metadata:
+            name: workflowaccesspolicies.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+    asserts:
+      - hasDocuments:
+          count: 14
+        template: dapr/crds.yaml
+      - equal:
+          path: metadata.name
+          value: components.dapr.diagrid.io
+        template: dapr/crds.yaml
+        documentIndex: 7
+      - equal:
+          path: metadata.name
+          value: workflowaccesspolicies.dapr.diagrid.io
+        template: dapr/crds.yaml
+        documentIndex: 13
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  # The conversion webhook's placeholder is patched by a Dapr operator that
+  # serves it; an upgrade must not put the placeholder back.
+  - it: keeps the conversion webhook clientConfig already in the cluster
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: subscriptions.dapr.io
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent
+          spec:
+            conversion:
+              strategy: Webhook
+              webhook:
+                clientConfig:
+                  caBundle: Q0E=
+                  service:
+                    namespace: dapr-system
+                    name: dapr-webhook
+                    path: /convert
+    template: dapr/crds.yaml
+    documentIndex: 5
+    asserts:
+      - equal:
+          path: metadata.name
+          value: subscriptions.dapr.io
+      - equal:
+          path: spec.conversion.webhook.clientConfig
+          value:
+            caBundle: Q0E=
+            service:
+              namespace: dapr-system
+              name: dapr-webhook
+              path: /convert
+
+  - it: refuses a CRD another Helm release owns
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: dapr
+              meta.helm.sh/release-namespace: dapr-system
+    template: dapr/crds.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "the CRD components.dapr.io belongs to the Helm release dapr in namespace dapr-system. Add it to dapr.crds.exclude"
+      # The render cannot tell an uninstalled release from a live one.
+      - failedTemplate:
+          errorPattern: "If that release is uninstalled, remove the CRD's meta.helm.sh/release-name and meta.helm.sh/release-namespace annotations and its app.kubernetes.io/managed-by label"
+
+  - it: refuses a CRD an Argo CD application owns
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: configurations.dapr.io
+            annotations:
+              argocd.argoproj.io/tracking-id: dependencies:apiextensions.k8s.io/CustomResourceDefinition:/configurations.dapr.io
+    template: dapr/crds.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "the CRD configurations.dapr.io belongs to the Argo CD application"
+
+  # The cluster a region shares with the controlplane's dapr-crds release, or
+  # the self-hosted infrastructure chart: that release owns some, this chart
+  # the rest.
+  - it: leaves the CRDs dapr.crds.exclude names to their owner and installs the rest
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: dapr-crds
+              meta.helm.sh/release-namespace: controlplane
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: configurations.dapr.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: dapr-crds
+              meta.helm.sh/release-namespace: controlplane
+    set:
+      dapr.crds.exclude:
+        - components.dapr.io
+        - configurations.dapr.io
+    asserts:
+      - hasDocuments:
+          count: 12
+        template: dapr/crds.yaml
+      - notMatchRegex:
+          path: metadata.name
+          pattern: "^(components|configurations)\\.dapr\\.io$"
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  # Argo CD renders blind, so the list alone keeps the chart off the CRDs the
+  # dapr-crds application owns.
+  - it: leaves out the excluded CRDs when the render cannot see the cluster
+    set:
+      dapr.crds.exclude:
+        - components.dapr.io
+        - configurations.dapr.io
+        - httpendpoints.dapr.io
+        - mcpservers.dapr.io
+        - resiliencies.dapr.io
+        - subscriptions.dapr.io
+    template: dapr/crds.yaml
+    asserts:
+      - hasDocuments:
+          count: 8
+      - equal:
+          path: metadata.name
+          value: workflowaccesspolicies.dapr.io
+        documentIndex: 0
+      - equal:
+          path: spec.group
+          value: dapr.diagrid.io
+        documentIndex: 1
+
+  # An open-source Dapr owns the dapr.io CRDs; the region still owns its own.
+  - it: installs the dapr.diagrid.io CRDs when every dapr.io one is excluded
+    set:
+      dapr.crds.exclude:
+        - components.dapr.io
+        - configurations.dapr.io
+        - httpendpoints.dapr.io
+        - mcpservers.dapr.io
+        - resiliencies.dapr.io
+        - subscriptions.dapr.io
+        - workflowaccesspolicies.dapr.io
+    template: dapr/crds.yaml
+    asserts:
+      - hasDocuments:
+          count: 7
+      - equal:
+          path: spec.group
+          value: dapr.diagrid.io
+
+  - it: leaves the dapr.diagrid.io CRDs dapr.crds.exclude names to their owner
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.diagrid.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent-other
+    set:
+      dapr.crds.exclude:
+        - components.dapr.diagrid.io
+    asserts:
+      - hasDocuments:
+          count: 13
+        template: dapr/crds.yaml
+      - notMatchRegex:
+          path: metadata.name
+          pattern: "^components\\.dapr\\.diagrid\\.io$"
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 0
+        template: dapr/crds-adoption.yaml
+
+  # Another region in the cluster owns them; taking them over would fight it.
+  - it: refuses a dapr.diagrid.io CRD another region's release owns
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: subscriptions.dapr.diagrid.io
+            labels:
+              app.kubernetes.io/managed-by: Helm
+            annotations:
+              meta.helm.sh/release-name: catalyst
+              meta.helm.sh/release-namespace: cra-agent-other
+    template: dapr/crds.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "the CRD subscriptions.dapr.diagrid.io belongs to the Helm release catalyst in namespace cra-agent-other. Add it to dapr.crds.exclude"
+
+  # OneBox's second region clears the local values' list with --set ...=null.
+  - it: installs every CRD when dapr.crds.exclude is null
+    set:
+      dapr.crds.exclude: null
+    template: dapr/crds.yaml
+    asserts:
+      - hasDocuments:
+          count: 14
+
+  - it: refuses an exclude entry that names no CRD of the chart
+    set:
+      dapr.crds.exclude:
+        - component.dapr.io
+    template: dapr/crds.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "dapr.crds.exclude names component.dapr.io, which is not one of this chart's Dapr CRDs"
+
+  - it: leaves another owner's CRDs alone with dapr.crds.enabled false
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            annotations:
+              meta.helm.sh/release-name: dapr
+              meta.helm.sh/release-namespace: dapr-system
+    set:
+      dapr.crds.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 9
+        template: dapr/rbac.yaml
+
+  # ---------------------------------------------------------------------------
+  # Adoption of the CRDs an agent created before the chart owned them
+  # ---------------------------------------------------------------------------
+  - it: leaves an unowned CRD to the adoption hook
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: &unownedComponents
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.io
+            labels:
+              app.kubernetes.io/part-of: dapr
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: subscriptions.dapr.io
+    asserts:
+      - hasDocuments:
+          count: 12
+        template: dapr/crds.yaml
+      - notMatchRegex:
+          path: metadata.name
+          pattern: "^(components|subscriptions)\\.dapr\\.io$"
+        template: dapr/crds.yaml
+      - hasDocuments:
+          count: 5
+        template: dapr/crds-adoption.yaml
+      - isKind:
+          of: ServiceAccount
+        template: dapr/crds-adoption.yaml
+        documentIndex: 0
+      - isKind:
+          of: ClusterRole
+        template: dapr/crds-adoption.yaml
+        documentIndex: 1
+      - isKind:
+          of: ClusterRoleBinding
+        template: dapr/crds-adoption.yaml
+        documentIndex: 2
+      - isKind:
+          of: ConfigMap
+        template: dapr/crds-adoption.yaml
+        documentIndex: 3
+      - isKind:
+          of: Job
+        template: dapr/crds-adoption.yaml
+        documentIndex: 4
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        template: dapr/crds-adoption.yaml
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        template: dapr/crds-adoption.yaml
+
+  # The hook's RBAC reaches the CRDs it adopts and nothing else, and is named
+  # per install like the Dapr cluster roles.
+  - it: grants the adoption hook get and patch on the CRDs it adopts only
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    template: dapr/crds-adoption.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-crds-adoption-cra-agent
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["apiextensions.k8s.io"]
+              resources: ["customresourcedefinitions"]
+              resourceNames: ["components.dapr.io", "subscriptions.dapr.io"]
+              verbs: ["get", "patch"]
+
+  - it: binds the adoption hook's ServiceAccount to its ClusterRole
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    template: dapr/crds-adoption.yaml
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: roleRef.name
+          value: catalyst-dapr-crds-adoption-cra-agent
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: catalyst-dapr-crds-adoption
+              namespace: cra-agent
+
+  # What the hook applies carries the ownership Helm checks before it adopts,
+  # so the next upgrade takes the CRD into the release.
+  - it: applies the chart's CRD with this release's ownership metadata
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    template: dapr/crds-adoption.yaml
+    documentIndex: 3
+    asserts:
+      - exists:
+          path: data["components.dapr.io.yaml"]
+      - exists:
+          path: data["subscriptions.dapr.io.yaml"]
+      - notExists:
+          path: data["configurations.dapr.io.yaml"]
+      - matchRegex:
+          path: data["components.dapr.io.yaml"]
+          pattern: "(?m)^    app.kubernetes.io/managed-by: Helm$"
+      - matchRegex:
+          path: data["components.dapr.io.yaml"]
+          pattern: "(?m)^    meta.helm.sh/release-name: catalyst$"
+      - matchRegex:
+          path: data["components.dapr.io.yaml"]
+          pattern: "(?m)^    meta.helm.sh/release-namespace: cra-agent$"
+      - matchRegex:
+          path: data["components.dapr.io.yaml"]
+          pattern: "(?m)^    helm.sh/resource-policy: keep$"
+      - matchRegex:
+          path: data["components.dapr.io.yaml"]
+          pattern: "(?m)^kind: CustomResourceDefinition$"
+
+  # No agent created a dapr.diagrid.io CRD, but one made by hand is taken over
+  # like any other unowned Dapr CRD.
+  - it: adopts an unowned dapr.diagrid.io CRD like a dapr.io one
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects:
+        - apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: components.dapr.diagrid.io
+    asserts:
+      - hasDocuments:
+          count: 13
+        template: dapr/crds.yaml
+      - notMatchRegex:
+          path: metadata.name
+          pattern: "^components\\.dapr\\.diagrid\\.io$"
+        template: dapr/crds.yaml
+      - exists:
+          path: data["components.dapr.diagrid.io.yaml"]
+        template: dapr/crds-adoption.yaml
+        documentIndex: 3
+      - matchRegex:
+          path: data["components.dapr.diagrid.io.yaml"]
+          pattern: "(?m)^    meta.helm.sh/release-name: catalyst$"
+        template: dapr/crds-adoption.yaml
+        documentIndex: 3
+      - matchRegex:
+          path: data["components.dapr.diagrid.io.yaml"]
+          pattern: "(?m)^  group: dapr.diagrid.io$"
+        template: dapr/crds-adoption.yaml
+        documentIndex: 3
+
+  - it: runs the adoption as the agent's field manager, with k8s-tools, as non-root
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    template: dapr/crds-adoption.yaml
+    documentIndex: 4
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: catalyst-dapr-crds-adoption
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/k8s-tools:1.0.0
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "kubectl apply --server-side --force-conflicts --field-manager=cra-agent -f"
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: catalyst-dapr-crds-adoption
+
+  # A pre-upgrade hook that cannot schedule fails the upgrade, so it follows
+  # shared.scheduling like every other Catalyst pod.
+  - it: schedules the adoption hook with shared.scheduling
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    set:
+      shared.scheduling.nodeSelector:
+        pool: catalyst
+      shared.scheduling.tolerations:
+        - key: dedicated
+          operator: Equal
+          value: catalyst
+          effect: NoSchedule
+      shared.scheduling.affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: pool
+                    operator: In
+                    values: [catalyst]
+    template: dapr/crds-adoption.yaml
+    documentIndex: 4
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            pool: catalyst
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: dedicated
+              operator: Equal
+              value: catalyst
+              effect: NoSchedule
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key
+          value: pool
+
+  - it: renders no scheduling on the adoption hook by default
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    template: dapr/crds-adoption.yaml
+    documentIndex: 4
+    asserts:
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.affinity
+
+  - it: pulls the adoption image from global.image.registry when set
+    release:
+      upgrade: true
+    kubernetesProvider:
+      scheme: *crdScheme
+      objects: *unownedComponents
+    set:
+      global.image.registry: mirror.example.com/catalyst
+    template: dapr/crds-adoption.yaml
+    documentIndex: 4
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: mirror.example.com/catalyst/k8s-tools:1.0.0
+
+  # ---------------------------------------------------------------------------
+  # Cluster roles of the region's Dapr control plane
+  # ---------------------------------------------------------------------------
+  - it: renders a ClusterRole and a binding for the operator, scheduler and Sentry
+    template: dapr/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 9
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-cra-agent
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-cra-agent
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-scheduler-cra-agent
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-scheduler-cra-agent
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-sentry-cra-agent
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-sentry-cra-agent
+        documentIndex: 5
+
+  # A rollback to a chart without them must not take them from a running Dapr
+  # before the rolled-back agent renders the Dapr chart's own; the cleanup
+  # hook deletes them on uninstall.
+  - it: keeps the cluster roles and bindings past a rollback, in Helm and Argo CD
+    template: dapr/rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+      - equal:
+          path: metadata.annotations["argocd.argoproj.io/sync-options"]
+          value: Prune=false
+
+  # Cluster-scoped, so two regions in one cluster must not share a name, and
+  # none may take a name the Dapr chart renders for an open-source Dapr.
+  - it: names the cluster roles after the release namespace
+    release:
+      namespace: region-b
+    template: dapr/rbac.yaml
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^catalyst-dapr-(operator|scheduler|sentry|operator-project|operator-config)-region-b$"
+      - notMatchRegex:
+          path: metadata.name
+          pattern: "^dapr-"
+
+  - it: binds the Dapr ServiceAccounts in the default Dapr namespace
+    template: dapr/rbac.yaml
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: dapr-operator
+              namespace: root-dapr-system
+        documentIndex: 1
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: dapr-scheduler
+              namespace: root-dapr-system
+        documentIndex: 3
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: dapr-sentry
+              namespace: root-dapr-system
+        documentIndex: 5
+
+  - it: binds the Dapr ServiceAccounts in the chosen Dapr namespace
+    set:
+      global.namespaces.dapr: catalyst-dapr
+    template: dapr/rbac.yaml
+    asserts:
+      - equal:
+          path: subjects[0].namespace
+          value: catalyst-dapr
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: catalyst-dapr
+        documentIndex: 3
+      - equal:
+          path: subjects[0].namespace
+          value: catalyst-dapr
+        documentIndex: 5
+
+  # The rules the Dapr fork chart renders with the agent's root Dapr values;
+  # a Dapr bump that changes them changes these. The operator's also hold the
+  # dapr.diagrid.io copies of the dapr.io rule (CAP-3060).
+  - it: grants the operator the fork chart's dapr-operator-admin rules
+    template: dapr/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["apps"]
+              resources: ["deployments", "deployments/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["apps"]
+              resources: ["statefulsets", "statefulsets/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["services", "services/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+              verbs: ["get", "list", "watch"]
+
+  # agent.config.internal_dapr.operator.read_secrets (CAP-3004): true, the
+  # default, keeps the rule above; false leaves the operator no Secret
+  # permission, so a secretKeyRef it would resolve fails instead.
+  - it: keeps the operator's secrets rule with operator.read_secrets true
+    set:
+      agent.config.internal_dapr.operator.read_secrets: true
+    template: dapr/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "list", "watch"]
+
+  - it: keeps the operator's secrets rule when operator.read_secrets is null
+    set:
+      agent.config.internal_dapr.operator.read_secrets: null
+    template: dapr/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get", "list", "watch"]
+
+  - it: leaves the secrets rule out of the operator's role with operator.read_secrets false
+    set:
+      agent.config.internal_dapr.operator.read_secrets: false
+    template: dapr/rbac.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["apps"]
+              resources: ["deployments", "deployments/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["apps"]
+              resources: ["statefulsets", "statefulsets/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["services", "services/finalizers"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+              verbs: ["get", "list", "watch"]
+
+  - it: grants the scheduler the fork chart's dapr-scheduler rules
+    template: dapr/rbac.yaml
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["namespaces"]
+              verbs: ["get", "list", "watch"]
+
+  # The fork chart's dapr-sentry rules, with the workloads' Configurations in
+  # dapr.diagrid.io too, where a region without dapr.io keeps them.
+  - it: grants Sentry the fork chart's dapr-sentry rules, in both groups
+    template: dapr/rbac.yaml
+    documentIndex: 4
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["authentication.k8s.io"]
+              resources: ["tokenreviews"]
+              verbs: ["create"]
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["configurations"]
+              verbs: ["list", "get", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["list", "get", "watch"]
+
+  # ---------------------------------------------------------------------------
+  # The Catalyst operator's per-namespace grants
+  # ---------------------------------------------------------------------------
+  # Granted in a project namespace only by the RoleBinding the agent creates
+  # there, so no ClusterRoleBinding names it. It reads the project's Dapr
+  # resources and pods, and Secrets by name only (get), never listed or watched.
+  - it: renders the operator's per-project ClusterRole, bound by no ClusterRoleBinding
+    template: dapr/rbac.yaml
+    documentIndex: 6
+    asserts:
+      - isKind:
+          of: ClusterRole
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-project-cra-agent
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: dapr
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["get"]
+      - notEqual:
+          path: roleRef.name
+          value: catalyst-dapr-operator-project-cra-agent
+        documentSelector:
+          path: kind
+          value: ClusterRoleBinding
+          matchMany: true
+
+  # agent.config.internal_dapr.operator.read_secrets: true, the default, unset
+  # or null keeps the secrets rule above; false leaves it out, so this grant
+  # gives the operator no Secret read in a project namespace.
+  - it: keeps the operator's per-project secrets rule with operator.read_secrets true
+    set:
+      agent.config.internal_dapr.operator.read_secrets: true
+    template: dapr/rbac.yaml
+    documentIndex: 6
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+
+  - it: keeps the operator's per-project secrets rule when operator.read_secrets is null
+    set:
+      agent.config.internal_dapr.operator.read_secrets: null
+    template: dapr/rbac.yaml
+    documentIndex: 6
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+
+  # An operator block without read_secrets. Once values.yaml carries
+  # read_secrets: true, the null case above is the one that unsets it.
+  - it: keeps the operator's per-project secrets rule when operator.read_secrets is unset
+    set:
+      agent.config.internal_dapr.operator: {}
+    template: dapr/rbac.yaml
+    documentIndex: 6
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+
+  - it: leaves the secrets rule out of the operator's per-project role with operator.read_secrets false
+    set:
+      agent.config.internal_dapr.operator.read_secrets: false
+    template: dapr/rbac.yaml
+    documentIndex: 6
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-project-cra-agent
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+              verbs: ["get", "list", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list", "watch"]
+
+  - it: grants the operator the Dapr system Configuration alone, in the default Dapr namespace
+    template: dapr/rbac.yaml
+    documentIndex: 7
+    asserts:
+      - isKind:
+          of: Role
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-config-cra-agent
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["dapr.io"]
+              resources: ["configurations"]
+              resourceNames: ["daprsystem"]
+              verbs: ["get"]
+
+  - it: binds the operator's Dapr system Configuration Role, in the default Dapr namespace
+    template: dapr/rbac.yaml
+    documentIndex: 8
+    asserts:
+      - isKind:
+          of: RoleBinding
+      - equal:
+          path: metadata.namespace
+          value: root-dapr-system
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: catalyst-dapr-operator-config-cra-agent
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: dapr-operator
+              namespace: root-dapr-system
+
+  - it: grants the operator the Dapr system Configuration in the chosen Dapr namespace
+    set:
+      global.namespaces.dapr: catalyst-dapr
+    template: dapr/rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: catalyst-dapr
+        documentIndex: 7
+      - equal:
+          path: metadata.namespace
+          value: catalyst-dapr
+        documentIndex: 8
+      - equal:
+          path: subjects[0].namespace
+          value: catalyst-dapr
+        documentIndex: 8

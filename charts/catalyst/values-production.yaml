@@ -81,7 +81,7 @@ agent:
           memory: 128Mi
 
     internal_dapr:
-      # Per-project Dapr scheduler. The 175Mi default ceiling triggers
+      # The region's shared Dapr scheduler. The 175Mi default ceiling triggers
       # OOMKill once job count climbs; drop limits and raise the request
       # floor so the pod is scheduled with enough headroom.
       scheduler_resources:

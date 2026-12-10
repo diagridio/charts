@@ -148,7 +148,7 @@ tests:
           content:
             apiGroups: ["coordination.k8s.io"]
             resources: ["leases"]
-            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            verbs: ["get", "list", "watch", "create", "update", "delete"]
 
   # The grant needs BOTH halves: the publisher enabled and a reader named.
   #

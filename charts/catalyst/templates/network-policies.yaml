@@ -27,6 +27,26 @@ Gotchas these policies encode:
 - ipBlock:
     cidr: 192.168.0.0/16
 {{- end }}
+{{- define "catalyst.netpol.internet" -}}
+- ipBlock:
+    cidr: 0.0.0.0/0
+    except:
+    - 10.0.0.0/8       # RFC1918 — pod/service CIDRs and cloud VNet subnets
+    - 172.16.0.0/12    # RFC1918
+    - 192.168.0.0/16   # RFC1918
+    - 169.254.0.0/16   # link-local, incl. cloud metadata/IMDS endpoints
+{{- end }}
+{{- /* catalyst.netpol.controlPlaneEgress is the egress rule to a control plane
+       in this cluster (networkPolicies.controlPlane.namespace): its pods have
+       private addresses, which catalyst.netpol.internet leaves out. */}}
+{{- define "catalyst.netpol.controlPlaneEgress" -}}
+{{- with .Values.networkPolicies.controlPlane.namespace }}
+- to:
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ . }}
+{{- end }}
+{{- end }}
 {{- define "catalyst.netpol.apiserverEgress" -}}
 {{- if .Values.networkPolicies.apiserver.endpointCIDR }}
 - to:
@@ -155,6 +175,21 @@ spec:
   - from:
     - ipBlock:
         cidr: 0.0.0.0/0
+  {{- if .Values.gateway.clusterLocal.enabled }}
+    # The cluster-local port is for pods in this cluster only, so this rule
+    # names the region's own ports, and the next admits the cluster-local port
+    # from pods in any namespace.
+    ports:
+    - port: {{ .Values.gateway.envoy.service.targetPort }}
+    - port: {{ .Values.gateway.envoy.service.httpsTargetPort }}
+    {{- if and .Values.gateway.envoy.admin.enabled .Values.gateway.envoy.health.enabled }}
+    - port: {{ .Values.gateway.envoy.health.port }}
+    {{- end }}
+  - from:
+    - namespaceSelector: {}
+    ports:
+    - port: {{ .Values.gateway.clusterLocal.port }}
+  {{- end }}
 ---
 # the release namespace initiates into project namespaces (mirror of the
 # generated allow-system-ingress "floor" that admits it into every project ns)
@@ -206,7 +241,8 @@ spec:
 # control plane, sentry, trust anchors, NATS, tunnel upstream, metrics/logs
 # push — all public endpoints reached by DNS name. "The internet, but nothing
 # internal": the excepts carve internal reachability back out so anything
-# in-cluster/in-VNet must get its own explicit allow.
+# in-cluster/in-VNet must get its own explicit allow. A control plane in this
+# cluster is one: networkPolicies.controlPlane.namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -217,13 +253,8 @@ spec:
   policyTypes: [Egress]
   egress:
   - to:
-    - ipBlock:
-        cidr: 0.0.0.0/0
-        except:
-        - 10.0.0.0/8       # RFC1918 — pod/service CIDRs and cloud VNet subnets
-        - 172.16.0.0/12    # RFC1918
-        - 192.168.0.0/16   # RFC1918
-        - 169.254.0.0/16   # link-local, incl. cloud metadata/IMDS endpoints
+    {{- include "catalyst.netpol.internet" . | nindent 4 }}
+  {{- include "catalyst.netpol.controlPlaneEgress" . | nindent 2 }}
 ---
 # internal Dapr control plane (agent installs it at runtime)
 apiVersion: networking.k8s.io/v1
@@ -329,6 +360,11 @@ spec:
 {{- range $name := list "postgresql" "kafka" }}
 {{- if eq (include "catalyst.namespacesValue" (list $ $name)) $ns }}
 {{- $backends = append $backends (printf "shared-%s" $name) }}
+{{- /* The Kafka the agent installs today; shared-kafka is the Bitnami one an
+       older agent installed, which a region keeps until it migrates. */}}
+{{- if eq $name "kafka" }}
+{{- $backends = append $backends "diagrid-kafka" }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if $backends }}
@@ -357,28 +393,14 @@ spec:
 {{- end }}
 ---
 # ─────────────────────────────────────────────────────────────────────────────
-# Internal Dapr namespace. The agent installs Dapr there at runtime, but the
-# namespace must exist now for the policies below to apply — pre-create it.
-# The lookup guard skips the manifest when the namespace already exists (on
-# established installs the agent created it, and helm refuses to adopt
-# resources it doesn't own). resource-policy: keep stops helm from deleting
-# it out from under the runtime install on uninstall or on upgrades that drop
-# it from the release; the cleanup post-delete hook owns its teardown.
+# Internal Dapr namespace. The agent installs Dapr there at runtime;
+# dapr-namespace.yaml pre-creates it so the policies below can apply.
 # ─────────────────────────────────────────────────────────────────────────────
 # When it is the release namespace (global.namespaces.dapr), the release's own
 # policies above already cover what the namespace-wide ones here would, so
 # only the policies naming Dapr's pods are rendered.
 # ─────────────────────────────────────────────────────────────────────────────
 {{- if not $merged }}
-{{- if not (lookup "v1" "Namespace" "" $daprNs) }}
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: {{ $daprNs }}
-  annotations:
-    helm.sh/resource-policy: keep
----
-{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -514,5 +536,25 @@ spec:
     - namespaceSelector:
         matchLabels:
           cra.diagrid.io/project-namespace: "true"
+---
+# Sentry fetches the control plane's trust anchors when it starts, and fails to
+# start without them; with the OIDC provider on it also takes an identity from
+# the control plane's Sentry and dials the control plane. All by DNS name, as
+# allow-egress-internet in the release namespace, plus the control plane's own
+# namespace when it runs in this cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-sentry-control-plane
+  namespace: {{ $daprNs }}
+spec:
+  podSelector:
+    matchLabels:
+      app: dapr-sentry
+  policyTypes: [Egress]
+  egress:
+  - to:
+    {{- include "catalyst.netpol.internet" . | nindent 4 }}
+  {{- include "catalyst.netpol.controlPlaneEgress" . | nindent 2 }}
 {{- end }}
 {{- end }}

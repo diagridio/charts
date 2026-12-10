@@ -1,0 +1,80 @@
+# Management exchanges a bearer token from an issuer other than the
+# controlplane's at the region dp Sentry's mTLS OIDC listener. The chart points
+# it there under the switches the agent gives sidecars the listener under. See
+# templates/management/configmap.yaml.
+suite: Test management's dp Sentry token exchange URL
+templates:
+  - management/configmap.yaml
+tests:
+  - it: should leave the exchange off by default, as the listener is
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: sentry_oidc_url
+
+  - it: should point at the Sentry's OIDC listener once IdP federation and its mTLS listener are on
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  sentry_oidc_url: https://dapr-sentry\\.[^.]+\\.svc\\.cluster\\.local:9081$"
+
+  - it: should follow the listener's port
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.port: 9443
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  sentry_oidc_url: https://dapr-sentry\\.[^.]+\\.svc\\.cluster\\.local:9443$"
+
+  # values.schema.json requires idp_federation_enabled and mtls.enabled to move
+  # together, so federation without the listener never reaches the template.
+  # The schema aborts the render before any template runs, which helm-unittest
+  # can only assert with a bare failedTemplate.
+  - it: should refuse IdP federation without the mTLS listener
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+    asserts:
+      - failedTemplate: {}
+
+  - it: should leave the exchange off while OIDC is off
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.enabled: false
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: sentry_oidc_url
+
+  - it: should keep an explicit URL
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      management.config.http_server_auth.sentry_oidc_url: https://sentry.example.internal:9500
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  sentry_oidc_url: https://sentry\\.example\\.internal:9500$"
+
+  - it: should leave the exchange off with bearer tokens turned off, which management refuses
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      management.config.http_server_auth.disable_jwt: true
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: sentry_oidc_url

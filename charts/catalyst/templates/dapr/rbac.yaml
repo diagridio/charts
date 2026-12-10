@@ -1,0 +1,259 @@
+{{- /*
+The cluster-wide grants of the region's Dapr control plane, which the Dapr
+chart would otherwise render: the agent installs it with
+global.rbac.skipClusterRBAC, so it renders none. The rules are the ones the
+Dapr fork chart renders with the agent's values for root Dapr (sidecar injector
+off, operator webhooks off, service reconciler off, watchdog off); their
+namespaced Roles stay in the Dapr chart. The subjects are the ServiceAccounts
+the Dapr chart creates in the Dapr namespace.
+
+Beside them, the per-namespace grants of the Catalyst operator, which the
+agent runs in the fork's place in the same dapr-operator Deployment and
+ServiceAccount, and which reads only through them (CAP-2957): $operatorProject,
+which the agent binds in each project namespace, and $operatorConfig in the
+Dapr namespace. $operator stays bound beside them while
+agent.config.internal_dapr.operator.catalyst_operator can still switch a region
+back to the fork's operator, which reads through it; it goes once the Catalyst
+operator has run in production (CAP-2985).
+
+$operator and $operatorProject grant the seven kinds in dapr.diagrid.io too,
+whatever agent.config.internal_dapr.prefer_diagrid_api_group says: the agent
+writes every resource to both groups, and the Catalyst operator reads the
+dapr.diagrid.io copies when that setting is on (CAP-3060). Granting them with
+the setting off means turning it on needs no RBAC change to roll out first.
+$operatorConfig reads only the daprsystem Configuration in the Dapr namespace,
+which nothing writes to dapr.diagrid.io, so it stays dapr.io; a region without
+dapr.io has no daprsystem, and its operator does not read it. $sentry reads the
+Configuration each workload names for its trust domain, from dapr.diagrid.io
+in a region without dapr.io (CAP-3083), so it grants both groups, whatever the
+setting.
+
+Created before the agent rolls on an upgrade, so each Dapr service holds these
+before the agent's next Dapr upgrade deletes the chart's own ClusterRoles.
+
+Kept by Helm (helm.sh/resource-policy: keep) and by Argo CD (Prune=false), so
+the order holds the other way too. A rollback to a chart without them would
+otherwise delete them at once, and leave the operator, scheduler and Sentry
+without their cluster-wide rules until the rolled-back agent re-renders the
+Dapr chart's own: no new sidecar gets a certificate in between. Uninstall
+deletes them in the cleanup hook (post-delete-hook.yaml), after Dapr.
+*/}}
+{{- $daprNamespace := include "catalyst.daprNamespace" . }}
+{{- $operator := include "catalyst.daprClusterRoleName" (dict "service" "operator" "context" .) }}
+{{- $scheduler := include "catalyst.daprClusterRoleName" (dict "service" "scheduler" "context" .) }}
+{{- $sentry := include "catalyst.daprClusterRoleName" (dict "service" "sentry" "context" .) }}
+{{- $operatorProject := include "catalyst.daprClusterRoleName" (dict "service" "operator-project" "context" .) }}
+{{- $operatorConfig := include "catalyst.daprClusterRoleName" (dict "service" "operator-config" "context" .) }}
+{{- /*
+agent.config.internal_dapr.operator.read_secrets: unset or null reads as true,
+the same as the agent reads it (OperatorConfig.ReadsSecrets).
+*/}}
+{{- $readSecrets := ne (toString (dig "agent" "config" "internal_dapr" "operator" "read_secrets" true .Values.AsMap)) "false" }}
+# dapr-operator: reads the Dapr resources in every project namespace, in both
+# groups, the workloads and Services there, and, unless
+# agent.config.internal_dapr.operator.read_secrets is false, the Secrets their
+# secretKeyRefs name when no secret store is named.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $operator }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/finalizers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "statefulsets/finalizers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services", "services/finalizers"]
+    verbs: ["get", "list", "watch"]
+  {{- if $readSecrets }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+    resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $operator }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $operator }}
+subjects:
+  - kind: ServiceAccount
+    name: dapr-operator
+    namespace: {{ $daprNamespace }}
+---
+# dapr-scheduler: watches namespaces to drop the jobs of one that is deleted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $scheduler }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $scheduler }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $scheduler }}
+subjects:
+  - kind: ServiceAccount
+    name: dapr-scheduler
+    namespace: {{ $daprNamespace }}
+---
+# dapr-sentry: validates the ServiceAccount tokens sidecars present and reads
+# the pods and Dapr Configurations behind them, in every project namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $sentry }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+    resources: ["configurations"]
+    verbs: ["list", "get", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "get", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $sentry }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $sentry }}
+subjects:
+  - kind: ServiceAccount
+    name: dapr-sentry
+    namespace: {{ $daprNamespace }}
+---
+# dapr-operator, in one project namespace: the Dapr resources there, in both
+# groups, the pods the Configuration handler lists for a caller (cached and
+# uncached), and, unless agent.config.internal_dapr.operator.read_secrets is
+# false, the Secrets their components reference.
+#
+# No ClusterRoleBinding binds it. The agent binds it with a RoleBinding of the
+# same name in each project namespace, in the namespace's own Helm release
+# (pkg/project/workflow/handlers/namespace), so the operator reads only the
+# namespaces of the region's projects. The agent may create that RoleBinding
+# because its own ClusterRole (agent/rbac.yaml) holds every rule here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $operatorProject }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+rules:
+  - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+    resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  {{- if $readSecrets }}
+  # Read directly, uncached, to resolve a component's secretKeyRef. Left out
+  # when read_secrets is false, as $operator's Secret rule is.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  {{- end }}
+---
+# dapr-operator, in the Dapr namespace: the Dapr system Configuration it loads
+# at start (its --config, daprsystem by default, which the agent leaves as it
+# is). The Dapr chart's own dapr-operator Role does not grant it outside a
+# namespaced install, and $operator stops covering it once it goes. The chart
+# pre-creates the Dapr namespace (dapr-namespace.yaml), so it exists by now.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $operatorConfig }}
+  namespace: {{ $daprNamespace }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+rules:
+  - apiGroups: ["dapr.io"]
+    resources: ["configurations"]
+    resourceNames: ["daprsystem"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $operatorConfig }}
+  namespace: {{ $daprNamespace }}
+  labels:
+    {{- include "common.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dapr
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $operatorConfig }}
+subjects:
+  - kind: ServiceAccount
+    name: dapr-operator
+    namespace: {{ $daprNamespace }}

@@ -38,8 +38,15 @@
 {{- $_ := set $agentConfig.project "default_managed_state_store_type" $resolved.stateStore.type -}}
 {{- if $resolved.stateStore.selfhosted -}}{{- $_ := set $agentConfig.project "selfhosted_postgresql" $resolved.stateStore.selfhosted -}}{{- end -}}
 {{- if $resolved.stateStore.external -}}{{- $_ := set $agentConfig.project "external_postgresql" $resolved.stateStore.external -}}{{- end -}}
+{{- if $resolved.stateStore.workflowStateShards -}}{{- $_ := set $agentConfig.project "postgresql_shards" (dict "workflows" $resolved.stateStore.workflowStateShards) -}}{{- end -}}
 {{- $_ := set $agentConfig.project "default_managed_pubsub_type" $resolved.pubsub.type -}}
 {{- if $resolved.pubsub.selfhosted -}}{{- $_ := set $agentConfig.project "selfhosted_kafka" $resolved.pubsub.selfhosted -}}{{- end -}}
+{{- /* The Kafka the agent creates pulls apache/kafka from the mirror too. */ -}}
+{{- if and (eq $resolved.pubsub.type "kafka-shared-selfhosted") .Values.global.image.registry -}}
+  {{- $selfhostedKafka := $resolved.pubsub.selfhosted | default dict -}}
+  {{- $_ := set $selfhostedKafka "image_registry" .Values.global.image.registry -}}
+  {{- $_ := set $agentConfig.project "selfhosted_kafka" $selfhostedKafka -}}
+{{- end -}}
 {{- if $resolved.pubsub.external -}}{{- $_ := set $agentConfig.project "external_kafka" $resolved.pubsub.external -}}{{- end -}}
 {{- /* Managed Redis. Emit default_managed_redis_type
        ONLY when Redis is enabled. The agent treats an absent field as disabled. */ -}}
@@ -77,7 +84,7 @@
   {{- $_ := unset $scheduler "external_postgresql" -}}
 {{- end -}}
 {{- /* Propagate top-level shared.scheduling so the agent applies it to every
-       workload it provisions (sidecars, per-project Dapr, per-project OTel).
+       workload it provisions (sidecars, the shared Dapr, per-project OTel).
        Two conversions happen here to dodge viper gotchas in the agent:
          - nodeSelector map -> list-of-pairs (preserves label keys with ".")
          - affinity map    -> YAML string literal (preserves camelCase keys) */ -}}
@@ -118,20 +125,49 @@
        credential. Only the NAME and KEY are emitted — the material stays in the
        Secret, which is why this is not simply an agent.config.project entry. The
        block is omitted entirely when no credential is configured, so a region
-       without an assistant carries no half-set reference. */ -}}
+       without an assistant carries no half-set reference.
+
+       The model settings beside the key travel with it: they say which
+       deployment the key is for, so settings with no key configure nothing and
+       are refused rather than dropped. useResponsesAPI is emitted only when set,
+       so false is a choice and unset keeps the control plane's default. */ -}}
+{{- $reagentLLM := (((.Values.agent).reagent).llm) | default dict -}}
+{{- $reagentLLMSettings := dict -}}
+{{- range $valuesName, $configKey := dict "apiType" "api_type" "endpoint" "endpoint" "apiVersion" "api_version" "model" "model" -}}
+  {{- with index $reagentLLM $valuesName -}}{{- $_ := set $reagentLLMSettings $configKey . -}}{{- end -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $reagentLLM.useResponsesAPI) -}}
+  {{- $_ := set $reagentLLMSettings "use_responses_api" $reagentLLM.useResponsesAPI -}}
+{{- end -}}
 {{- $reagentLLMSecret := include "agent.reagentLLMSecretName" . -}}
 {{- if $reagentLLMSecret -}}
   {{- if not $agentConfig.project -}}{{- $_ := set $agentConfig "project" dict -}}{{- end -}}
-  {{- $_ := set $agentConfig.project "reagent_llm" (dict "secret_name" $reagentLLMSecret "secret_key" (include "agent.reagentLLMSecretKey" .)) -}}
+  {{- $_ := set $agentConfig.project "reagent_llm" (merge (dict "secret_name" $reagentLLMSecret "secret_key" (include "agent.reagentLLMSecretKey" .)) $reagentLLMSettings) -}}
+{{- else if $reagentLLMSettings -}}
+  {{- fail "agent.reagent.llm: apiType, endpoint, apiVersion, model and useResponsesAPI are settings for the assistant's model key, and no key is set: set agent.reagent.llm.existingSecret or agent.reagent.llm.apiKey" -}}
 {{- end -}}
 {{- $_ := set $agentConfig "control_plane_namespace" .Values.global.control_plane_namespace -}}
 {{- $_ := set $agentConfig "control_plane_url" .Values.global.control_plane_url -}}
+{{- with .Values.global.external_control_plane_url }}
+{{- $_ := set $agentConfig "external_control_plane_url" . -}}
+{{- end }}
+{{- with .Values.global.control_plane_dial_address -}}
+  {{- $_ := set $agentConfig "control_plane_dial_address" . -}}
+{{- end -}}
+{{- with .Values.global.external_control_plane_dial_address -}}
+  {{- $_ := set $agentConfig "external_control_plane_dial_address" . -}}
+{{- end -}}
 {{- $_ := set $agentConfig "control_plane_http_url" .Values.global.control_plane_http_url -}}
 {{- /* The deployment-wide skip-verify switch only ever loosens a per-endpoint flag. */ -}}
 {{- $insecureSkipVerify := eq (include "catalyst.tls.insecureSkipVerify" .) "true" -}}
 {{- $_ := set $agentConfig "control_plane_http_insecure" (or $insecureSkipVerify .Values.global.control_plane_http_insecure) -}}
 {{- $_ := set $agentConfig "sentry" (include "catalyst.sentryConfig" . | fromYaml) -}}
 {{- $_ := set $agentConfig.project "namespace_prefix" (include "catalyst.namespacesValue" (list . "projectPrefix")) -}}
+{{- /* Whether management serves workload metrics, which the agent reports to
+       the control plane: spec.compute is accepted only in a region whose
+       every host serves them. Derived, so the report cannot disagree with
+       management's own setting. */ -}}
+{{- $_ := set $agentConfig "workload_metrics" (dict "enabled" (dig "config" "workload_metrics" "enabled" false (.Values.management | default dict))) -}}
 {{- /* Where the agent installs the shared data backends. The Dapr namespace
        reaches it as sentry.namespace, above. */ -}}
 {{- $_ := set $agentConfig "namespaces" (dict
@@ -161,8 +197,8 @@
 {{- $_ := set $agentConfig "secretsprovider" .Values.global.secrets.provider -}}
 {{- $_ := set $agentConfig "secrets_redis" .Values.global.secrets.redis -}}
 {{- $_ := set $agentConfig "secrets_aws_secretmanager" .Values.global.secrets.aws -}}
-{{- if and (eq .Values.global.secrets.provider "postgresql") (not .Values.global.secrets.postgresql.existingSecret) -}}
-  {{- $_ := set $agentConfig "secrets_postgresql" .Values.global.secrets.postgresql -}}
+{{- with include "catalyst.secretsPostgresqlConfig" . | fromYaml -}}
+  {{- $_ := set $agentConfig "secrets_postgresql" . -}}
 {{- end -}}
 {{- /* Merge the per-service feature-flag surface over the chart-wide one, with
        agent.config.featureflags winning on key collision. global.featureflags is
@@ -220,6 +256,28 @@
 {{- end -}}
 {{- $_ := set $injector "pull_policy" ($injector.pull_policy | default "IfNotPresent") -}}
 {{- $_ := set $agentConfig "identity_injector" $injector -}}
+{{- /* The Dapr operator (CAP-2985). internal_dapr.operator.catalyst_operator
+       is a chart-only switch: with it on and the consolidated image in use,
+       the agent is given internal_dapr.operator.image, the very image it runs
+       from (the same catalyst.image call as agent/deployment.yaml, so the
+       registry mirror and digest pin carry over), and runs /dapr-operator
+       from it in root Dapr's dapr-operator Deployment. Without an image the
+       agent runs the Dapr fork's operator. An image set by hand is kept,
+       unless catalyst_operator is false: then the fork's operator runs
+       whatever else is set, so switching back is always one value. */ -}}
+{{- $operator := $agentConfig.internal_dapr.operator | default dict -}}
+{{- $catalystOperator := ne (toString (dig "catalyst_operator" true $operator)) "false" -}}
+{{- $_ := unset $operator "catalyst_operator" -}}
+{{- if not $catalystOperator -}}
+  {{- $_ := unset $operator "image" -}}
+{{- else if and (not $operator.image) .Values.global.consolidated_image.enabled -}}
+  {{- $_ := set $operator "image" (include "catalyst.image" (dict "image" .Values.agent.image "consolidated" .Values.global.consolidated_image "global" .Values.global.image "context" .)) -}}
+{{- end -}}
+{{- if $operator -}}
+  {{- $_ := set $agentConfig.internal_dapr "operator" $operator -}}
+{{- else -}}
+  {{- $_ := unset $agentConfig.internal_dapr "operator" -}}
+{{- end -}}
 {{- /* Resolve the digests of the three Diagrid-supplied runtime images the agent
        installs into the region: the Dapr sidecar (injected into every customer
        app pod), the Catalyst OTel collector, and the private Sentry. They reach
@@ -308,8 +366,9 @@
 {{- /* Default ingress TLS secret from the gateway TLS settings when not explicitly set */ -}}
 {{- if and .Values.gateway.tls.enabled (not $agentConfig.host.ingress.tls.secret.name) -}}
   {{- $_ := set $agentConfig.host.ingress.tls.secret "name" (include "gateway.tlsSecretName" . | trim) -}}
-  {{- if and .Values.gateway.tls.certificates.caFile (not $agentConfig.host.ingress.tls.secret.ca_file) -}}
-    {{- $_ := set $agentConfig.host.ingress.tls.secret "ca_file" .Values.gateway.tls.certificates.caFile -}}
+  {{- $caFile := include "gateway.tlsCAFile" . -}}
+  {{- if and $caFile (not $agentConfig.host.ingress.tls.secret.ca_file) -}}
+    {{- $_ := set $agentConfig.host.ingress.tls.secret "ca_file" $caFile -}}
   {{- end -}}
 {{- end -}}
 apiVersion: v1

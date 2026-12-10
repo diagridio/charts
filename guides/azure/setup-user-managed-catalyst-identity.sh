@@ -162,7 +162,8 @@ else
     # Resolve the project/appid UIDs from the Diagrid control plane and derive the
     # sidecar service account namespace/name from them.
     log "Resolving UID for Catalyst project '${CATALYST_PROJECT}'..."
-    PROJECT_UID="$(diagrid project get "${CATALYST_PROJECT}" --output yaml | yq '.metadata.uid')"
+    PROJECT_YAML="$(diagrid project get "${CATALYST_PROJECT}" --output yaml)"
+    PROJECT_UID="$(yq '.metadata.uid' <<<"${PROJECT_YAML}")"
     if [[ -z "${PROJECT_UID}" || "${PROJECT_UID}" == "null" ]]; then
         echo "ERROR: could not resolve metadata.uid for project '${CATALYST_PROJECT}'." >&2
         exit 1
@@ -194,8 +195,17 @@ else
 
     IDENTITY_NAME="${IDENTITY_NAME:-catalyst-${CATALYST_PROJECT}-${CATALYST_APP}}"
     IDENTITY_TAG_VALUE="${CATALYST_PROJECT}/${CATALYST_APP}"
-    # Build the sidecar service account identity from the UIDs
-    SERVICE_ACCOUNT_NAMESPACE="prj-${PROJECT_UID}"
+    # The sidecar's service account lives in the project's namespace, which the
+    # control plane reports: it may be one the project chose, or use the
+    # region's own project prefix. A Diagrid CLI older than 1.141.0 or a
+    # control plane that doesn't report it leaves it empty; fall back to the
+    # default prj-<project-uid> then.
+    SERVICE_ACCOUNT_NAMESPACE="$(yq '.status.namespace.name // ""' <<<"${PROJECT_YAML}")"
+    if [[ -z "${SERVICE_ACCOUNT_NAMESPACE}" ]]; then
+        SERVICE_ACCOUNT_NAMESPACE="prj-${PROJECT_UID}"
+        log "WARNING: project '${CATALYST_PROJECT}' reports no namespace; assuming ${SERVICE_ACCOUNT_NAMESPACE}. Upgrade the Diagrid CLI if the region uses another project prefix or the project chose its namespace."
+    fi
+    # Build the sidecar service account name from the UIDs
     SERVICE_ACCOUNT_NAME="sidecar-${PROJECT_UID}-${APPID_UID}"
     FEDERATED_IDENTITY_CREDENTIAL_NAME="catalyst-${PROJECT_UID}-${APPID_UID}"
 fi

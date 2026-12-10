@@ -61,6 +61,9 @@ spec:
           - name: GOMEMLIMIT
             value: {{ $gomemlimit }}
           {{- end }}
+          {{- with include "catalyst.secretsPostgresqlRoleConnectionEnv" . }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- if and (eq .Values.global.secrets.provider "postgresql") .Values.global.secrets.postgresql.existingSecret }}
           {{- $pgSecret := .Values.global.secrets.postgresql.existingSecret }}
           {{- $pgKeys := .Values.global.secrets.postgresql.existingSecretKeys }}

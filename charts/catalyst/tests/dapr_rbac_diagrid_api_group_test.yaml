@@ -1,0 +1,107 @@
+suite: Dapr operator reads of dapr.diagrid.io
+templates:
+  - dapr/rbac.yaml
+release:
+  name: catalyst
+  namespace: cra-agent
+set:
+  join_token: "test-token"
+tests:
+  # The agent writes every Catalyst Dapr resource to dapr.io and to
+  # dapr.diagrid.io, and the Catalyst operator reads the dapr.diagrid.io copies
+  # when agent.config.internal_dapr.prefer_diagrid_api_group is on (CAP-3060).
+  # The operator's grants hold both groups whatever that setting says, so
+  # turning it on needs no RBAC change first. The operator's Dapr-namespace
+  # Role reads only the daprsystem Configuration, which nothing writes to
+  # dapr.diagrid.io. Sentry reads the Configuration each workload names, from
+  # dapr.diagrid.io in a region without dapr.io (CAP-3083), so it is granted
+  # both groups whatever the setting.
+  - it: grants the operator's cluster-wide and per-project roles reads of dapr.diagrid.io with the setting off
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-cra-agent
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-project-cra-agent
+        documentIndex: 6
+      - contains:
+          path: rules
+          content: &diagridReads
+            apiGroups: ["dapr.io", "dapr.diagrid.io"]
+            resources: ["components", "configurations", "subscriptions", "resiliencies", "httpendpoints", "mcpservers", "workflowaccesspolicies"]
+            verbs: ["get", "list", "watch"]
+        documentIndex: 0
+      - contains:
+          path: rules
+          content: *diagridReads
+        documentIndex: 6
+
+  - it: grants the operator's cluster-wide and per-project roles reads of dapr.diagrid.io with the setting on
+    set:
+      agent.config.internal_dapr.prefer_diagrid_api_group: true
+    asserts:
+      - contains:
+          path: rules
+          content: *diagridReads
+        documentIndex: 0
+      - contains:
+          path: rules
+          content: *diagridReads
+        documentIndex: 6
+
+  - it: keeps the per-project dapr.diagrid.io reads with operator.read_secrets false
+    set:
+      agent.config.internal_dapr.operator.read_secrets: false
+    asserts:
+      - contains:
+          path: rules
+          content: *diagridReads
+        documentIndex: 6
+
+  - it: grants Sentry the workloads' Configurations in both groups with the setting off
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-sentry-cra-agent
+        documentIndex: 4
+      - equal:
+          path: rules
+          value: &sentryRules
+            - apiGroups: ["authentication.k8s.io"]
+              resources: ["tokenreviews"]
+              verbs: ["create"]
+            - apiGroups: ["dapr.io", "dapr.diagrid.io"]
+              resources: ["configurations"]
+              verbs: ["list", "get", "watch"]
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["list", "get", "watch"]
+        documentIndex: 4
+
+  - it: grants Sentry the same rules in a region without dapr.io
+    set:
+      agent.config.internal_dapr.disable_dapr_io_api_group: true
+    asserts:
+      - equal:
+          path: rules
+          value: *sentryRules
+        documentIndex: 4
+
+  - it: grants the operator's Dapr-namespace Role nothing in dapr.diagrid.io
+    set:
+      agent.config.internal_dapr.prefer_diagrid_api_group: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: catalyst-dapr-operator-config-cra-agent
+        documentIndex: 7
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["dapr.io"]
+              resources: ["configurations"]
+              resourceNames: ["daprsystem"]
+              verbs: ["get"]
+        documentIndex: 7

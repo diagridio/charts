@@ -4,11 +4,23 @@ kind: ClusterRole
 metadata:
   name: {{ include "gateway.controlplane.serviceAccountName" . }}
 rules:
+  # The sidecar Services and their EndpointSlices. The gateway lists and
+  # watches them in each project namespace, not across the cluster
+  # (services/catalyst/pkg/nscache), so a RoleBinding in each project
+  # namespace would do; until the agent creates one there, this ClusterRole
+  # grants them everywhere.
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  # Namespaces, to find the project namespaces: those labelled
+  # cra.diagrid.io/project-namespace=true, those carrying a
+  # cra.diagrid.io/project-id label, and those named with the project prefix
+  # (nscache.ProjectNamespaces).
+  - apiGroups: [""]
+    resources: ["namespaces"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -31,8 +43,9 @@ rules:
   {{- if .Values.global.waitForDaprConfig.enabled }}
   # Read-only access used by the wait-for-dapr-config init container to
   # block startup until the cra-agent has created the Configuration CR
-  # referenced by this pod's `dapr.io/config` annotation.
-  - apiGroups: ["dapr.io"]
+  # referenced by this pod's `dapr.io/config` annotation, in dapr.diagrid.io
+  # in a region without dapr.io.
+  - apiGroups: ["dapr.io", "dapr.diagrid.io"]
     resources: ["configurations"]
     verbs: ["get"]
   {{- end }}
@@ -71,7 +84,7 @@ kind: Role
 metadata:
   name: {{ include "gateway.envoy.serviceAccountName" . }}-wait-for-dapr-config
 rules:
-  - apiGroups: ["dapr.io"]
+  - apiGroups: ["dapr.io", "dapr.diagrid.io"]
     resources: ["configurations"]
     verbs: ["get"]
 ---
