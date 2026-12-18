@@ -1,0 +1,68 @@
+suite: Test an address built from a domain left empty
+templates:
+  - domains.yaml
+set:
+  join_token: "test-token"
+tests:
+  - it: refuses an address built from a control plane domain that is empty
+    set:
+      agent.config.otel.loki_endpoint: "https://{{ .Values.global.controlPlaneDomain }}"
+    asserts:
+      - failedTemplate:
+          errorPattern: "^global.controlPlaneDomain is empty, and a setting builds its address from it"
+
+  - it: refuses one in a list, written with the root context and no spaces
+    set:
+      gateway.corsAllowedOrigins:
+        - "https://{{$.Values.global.controlPlaneDomain}}"
+    asserts:
+      - failedTemplate:
+          errorPattern: "^global.controlPlaneDomain is empty"
+
+  - it: refuses one piped on to another function
+    set:
+      agent.config.otel.loki_endpoint: "https://{{ .Values.global.controlPlaneDomain | lower -}}"
+    asserts:
+      - failedTemplate:
+          errorPattern: "^global.controlPlaneDomain is empty"
+
+  - it: leaves an expression that requires the domain to say so itself
+    set:
+      agent.config.otel.loki_endpoint: 'https://{{ .Values.global.controlPlaneDomain | required "set global.controlPlaneDomain" }}'
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: refuses an address built from a region domain that is empty, with the control plane's set
+    set:
+      global.controlPlaneDomain: catalyst.example.com
+      agent.config.otel.loki_endpoint: "https://{{ .Values.global.regionDomain }}"
+    asserts:
+      - failedTemplate:
+          errorPattern: "^global.regionDomain is empty"
+
+  - it: renders nothing with the domains set
+    set:
+      global.controlPlaneDomain: catalyst.example.com
+      global.regionDomain: apps.example.net
+      agent.config.otel.loki_endpoint: "https://{{ .Values.global.controlPlaneDomain }}"
+      gateway.corsAllowedOrigins:
+        - "https://{{ .Values.global.regionDomain }}"
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: leaves an expression with its own default for an empty domain alone
+    set:
+      global.controlPlaneDomain: catalyst.example.com
+      agent.config.otel.loki_endpoint: 'https://{{ .Values.global.regionDomain | default (printf "region.%s" .Values.global.controlPlaneDomain) }}'
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing with full addresses and no domain
+    set:
+      agent.config.otel.loki_endpoint: https://catalyst.example.com
+    asserts:
+      - hasDocuments:
+          count: 0

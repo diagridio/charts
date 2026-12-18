@@ -1,0 +1,21 @@
+{{- if eq (include "mcp.orgStatus" .) "true" }}
+{{- /* Where catalyst-mcp reads an organization's status and how it gets its
+       identity to do so: the same control plane and Sentry settings the
+       gateway's controlplane config carries. */ -}}
+{{- $configMap := dict -}}
+{{- $_ := set $configMap "control_plane_namespace" .Values.global.control_plane_namespace -}}
+{{- $_ := set $configMap "control_plane_url" (tpl (.Values.global.control_plane_url | default "") .) -}}
+{{- with .Values.global.control_plane_dial_address -}}
+  {{- $_ := set $configMap "control_plane_dial_address" (tpl . $) -}}
+{{- end -}}
+{{- $_ := set $configMap "sentry" (include "catalyst.sentryConfig" . | fromYaml) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcp.name" . }}-org-status-config
+  labels:
+    {{- include "mcp.labels" . | nindent 4 }}
+data:
+  "config.yaml": |
+{{ toYaml $configMap | indent 4 }}
+{{- end }}

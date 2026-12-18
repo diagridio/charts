@@ -474,3 +474,84 @@ tests:
           errorPattern: "shards.workflows.external lists external PostgreSQL shards"
         # helm-unittest reports the failure on management's ConfigMap
         template: management/configmap.yaml
+
+  # ---------------------------------------------------------------------------
+  # Workflow views servers (global.postgresql.shards.workflow_views): off by
+  # default, so the agent config carries nothing; count puts new projects'
+  # workflow views on self-hosted instances, external on listed servers.
+  # ---------------------------------------------------------------------------
+  - it: workflow views servers are off by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "workflow_views"
+        template: agent/configmap.yaml
+
+  - it: count creates self-hosted workflow views servers
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflow_views.count: 2
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards:\\n\\s+workflow_views:\\n\\s+count: 2"
+        template: agent/configmap.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "\\s+workflows:"
+        template: agent/configmap.yaml
+
+  - it: workflow views servers sit beside workflow state shards
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflows.count: 3
+      global.postgresql.shards.workflow_views.count: 1
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards:\\n\\s+workflow_views:\\n\\s+count: 1\\n\\s+workflows:\\n\\s+count: 3"
+        template: agent/configmap.yaml
+
+  - it: external lists external workflow views servers
+    set:
+      join_token: "test-token"
+      global.postgresql.create: false
+      global.postgresql.external.existing_secret_name: catalyst-postgres
+      global.postgresql.external.existing_secret_namespace: catalyst
+      global.postgresql.shards.workflow_views.external:
+        - name: views-0
+          auth_type: connectionString
+          existing_secret_name: catalyst-postgres-views-0
+          existing_secret_namespace: catalyst
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "postgresql_shards:\\n\\s+workflow_views:\\n\\s+external:\\n\\s+- auth_type: connectionString\\n\\s+existing_secret_name: catalyst-postgres-views-0\\n\\s+existing_secret_namespace: catalyst\\n\\s+name: views-0"
+        template: agent/configmap.yaml
+
+  - it: a workflow views count with an external state store is refused
+    set:
+      join_token: "test-token"
+      global.postgresql.create: false
+      global.postgresql.external.existing_secret_name: catalyst-postgres
+      global.postgresql.external.existing_secret_namespace: catalyst
+      global.postgresql.shards.workflow_views.count: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: "shards.workflow_views.count creates self-hosted PostgreSQL servers"
+        # helm-unittest reports the failure on management's ConfigMap
+        template: management/configmap.yaml
+
+  - it: external workflow views servers with the self-hosted state store are refused
+    set:
+      join_token: "test-token"
+      global.postgresql.shards.workflow_views.external:
+        - name: views-0
+          auth_type: connectionString
+    asserts:
+      - failedTemplate:
+          errorPattern: "shards.workflow_views.external lists external PostgreSQL servers"
+        # helm-unittest reports the failure on management's ConfigMap
+        template: management/configmap.yaml

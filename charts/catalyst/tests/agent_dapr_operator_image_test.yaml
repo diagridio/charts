@@ -50,11 +50,63 @@ tests:
           path: data["config.yaml"]
           pattern: "(?m)^  operator:\n    image:"
 
-  - it: should give no image without the consolidated image
+  - it: should give the agent its own cra-agent image without the consolidated image
     template: agent/configmap.yaml
     set:
       join_token: "test-token"
       global.consolidated_image.enabled: false
+      agent.image.tag: "9.9.9"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:9.9.9\n"
+
+  - it: should name the same cra-agent image the agent's own container runs
+    template: agent/deployment.yaml
+    set:
+      join_token: "test-token"
+      global.consolidated_image.enabled: false
+      agent.image.tag: "9.9.9"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:9.9.9
+
+  - it: should carry the registry mirror and the agent's digest pin without the consolidated image
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      global.consolidated_image.enabled: false
+      global.image.registry: mirror.example.com
+      agent.image.digest: "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image: mirror.example.com/cra-agent@sha256:e{64}\n"
+
+  # The agent refuses an operator image that names no registry, as OneBox's
+  # from-source cra-agent:iter does; OneBox sets the image by hand instead.
+  - it: should give no image when the agent image names no registry
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      global.consolidated_image.enabled: false
+      agent.image.registry: ""
+      agent.image.tag: iter
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "(?m)^  operator:\n    image:"
+
+  # A "/" alone is not a registry: diagridio/cra-agent would pull from Docker
+  # Hub, and the agent refuses it.
+  - it: should give no image when the agent repository has a path but no registry
+    template: agent/configmap.yaml
+    set:
+      join_token: "test-token"
+      global.consolidated_image.enabled: false
+      agent.image.registry: ""
+      agent.image.repository: diagridio/cra-agent
     asserts:
       - notMatchRegex:
           path: data["config.yaml"]

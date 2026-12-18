@@ -2,6 +2,7 @@
 {{- include "mcp.validateValues" . -}}
 {{- $gomemlimit := include "catalyst.GetGoLangGOMEMLIMITFromResourceLimits" (dict "limits" .Values.mcp.resources.limits "golimit" .Values.mcp.goSoftLimit) }}
 {{- $obo := ne (include "mcp.edgeAuthOBO" .) "" }}
+{{- $orgStatus := eq (include "mcp.orgStatus" .) "true" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,8 +22,17 @@ spec:
   template:
     metadata:
       {{- $trustedCAAnn := include "catalyst.trustedCA.podAnnotation" . }}
-      {{- if or .Values.mcp.podAnnotations $trustedCAAnn }}
+      {{- if or .Values.mcp.podAnnotations $trustedCAAnn $orgStatus }}
       annotations:
+        {{- if $orgStatus }}
+        {{- /* The identity catalyst-mcp asks the region's Sentry for: the App ID
+               is the one the control plane binds its read of an organization's
+               status to, and the Configuration (the agent's, as the gateway's
+               controlplane uses) puts it in the region's trust domain. */}}
+        dapr.io/app-id: catalyst-mcp
+        dapr.io/config: catalyst
+        checksum/org-status-config: {{ include (print $.Template.BasePath "/mcp/org-status-configmap.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.mcp.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -120,6 +130,9 @@ spec:
             {{- if or (eq (include "catalyst.tls.insecureSkipVerify" .) "true") .Values.mcp.insecureSkipVerify }}
             - "--insecure-skip-verify"
             {{- end }}
+            {{- if $orgStatus }}
+            - "--org-status-config=/etc/catalyst-mcp/org-status/config.yaml"
+            {{- end }}
             {{- with .Values.mcp.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -207,9 +220,24 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.mcp.resources | nindent 12 }}
-          {{- with include "catalyst.trustedCA.volumeMount" . }}
+          {{- $trustedCAMount := include "catalyst.trustedCA.volumeMount" . }}
+          {{- if or $trustedCAMount $orgStatus }}
           volumeMounts:
-            {{- . | nindent 12 }}
+            {{- with $trustedCAMount }}{{- . | nindent 12 }}{{- end }}
+            {{- if $orgStatus }}
+            - name: org-status-config
+              mountPath: /etc/catalyst-mcp/org-status
+              readOnly: true
+            {{- /* The token Sentry checks a pod's identity request against, and
+                   the CA bundle the control plane's and Sentry's certificates
+                   verify with: the mounts management takes its identity from. */}}
+            - name: sentry-identity-token
+              mountPath: /var/run/secrets/dapr.io/sentrytoken
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /var/run/secrets/diagrid.io/trust
+              readOnly: true
+            {{- end }}
           {{- end }}
       {{- $trustedCAVolume := include "catalyst.trustedCA.volume" . }}
       {{- if or $trustedCAVolume $obo }}
@@ -222,6 +250,22 @@ spec:
           configMap:
             name: region-details
             optional: true
+        {{- end }}
+        {{- if $orgStatus }}
+        - name: org-status-config
+          configMap:
+            name: {{ include "mcp.name" . }}-org-status-config
+        - name: trust-bundle
+          configMap:
+            name: ca-certificates-bundle
+        - name: sentry-identity-token
+          projected:
+            defaultMode: 420
+            sources:
+            - serviceAccountToken:
+                audience: dapr.io/sentry
+                expirationSeconds: 7200
+                path: token
         {{- end }}
       {{- end }}
       nodeSelector:

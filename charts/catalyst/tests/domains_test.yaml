@@ -1,0 +1,92 @@
+suite: Test addresses built from global.controlPlaneDomain and global.regionDomain
+templates:
+  - agent/configmap.yaml
+  - gateway/certificate.yaml
+  - gateway/configmap.yaml
+  - gateway/deployment.yaml
+  - mcp/org-status-configmap.yaml
+set:
+  join_token: "test-token"
+  global.controlPlaneDomain: catalyst.example.com
+  global.regionDomain: apps.example.net
+  global.external_control_plane_url: "catalyst-cloud.{{ .Values.global.controlPlaneDomain }}:443"
+  global.external_control_plane_dial_address: "{{ .Values.global.controlPlaneDomain }}:443"
+  agent.config.otel.loki_endpoint: "https://{{ .Values.global.controlPlaneDomain }}/diagrid/logs/otlp/v1/logs"
+  agent.config.otel.metrics_endpoint: "https://{{ .Values.global.controlPlaneDomain }}/diagrid/metrics/api/v1/push"
+  gateway.corsAllowedOrigins:
+    - "https://{{ .Values.global.controlPlaneDomain }}"
+    - https://console.example.com
+  gateway.tls.enabled: true
+  gateway.tls.source: selfSigned
+  gateway.tls.dnsNames:
+    - "{{ .Values.global.regionDomain }}"
+    - "*.full.example.net"
+tests:
+  - it: the agent's config has the control plane's addresses on its domain
+    template: agent/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "external_control_plane_url: .?catalyst-cloud\\.catalyst\\.example\\.com:443"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "external_control_plane_dial_address: .?catalyst\\.example\\.com:443"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "loki_endpoint: .?https://catalyst\\.example\\.com/diagrid/logs/otlp/v1/logs"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "metrics_endpoint: .?https://catalyst\\.example\\.com/diagrid/metrics/api/v1/push"
+
+  - it: the gateway accepts the console on the control plane's domain, beside a full origin
+    template: gateway/deployment.yaml
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: CORS_ALLOWED_ORIGINS
+            value: "https://catalyst.example.com,https://console.example.com"
+
+  - it: the gateway's certificate covers the region's domain, beside a full name
+    template: gateway/certificate.yaml
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.dnsNames
+          value: ["apps.example.net", "*.full.example.net"]
+
+  - it: catalyst-mcp's org status config has the control plane's address on its domain
+    template: mcp/org-status-configmap.yaml
+    set:
+      mcp.enabled: true
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+      global.control_plane_url: "catalyst-cloud.{{ .Values.global.controlPlaneDomain }}:443"
+      global.control_plane_dial_address: "gw.{{ .Values.global.controlPlaneDomain }}:443"
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "control_plane_url: .?catalyst-cloud\\.catalyst\\.example\\.com:443"
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "control_plane_dial_address: .?gw\\.catalyst\\.example\\.com:443"
+
+  - it: refuses a control plane domain that is a URL
+    template: agent/configmap.yaml
+    set:
+      global.controlPlaneDomain: https://catalyst.example.com
+    asserts:
+      - failedTemplate:
+          errorPattern: "global.controlPlaneDomain.*does not match pattern"
+
+  - it: refuses a region domain with a port
+    template: agent/configmap.yaml
+    set:
+      global.regionDomain: apps.example.net:443
+    asserts:
+      - failedTemplate:
+          errorPattern: "global.regionDomain.*does not match pattern"

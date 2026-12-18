@@ -1,0 +1,23 @@
+{{- /*
+Renders nothing. It fails an install whose values build an address from
+global.controlPlaneDomain or global.regionDomain while that domain is empty: the
+address would render as "https://oidc.", and the install would go ahead with it.
+
+An expression counts when it starts with the domain, printed on its own or
+piped on, as in {{ .Values.global.controlPlaneDomain | lower }}. One that says
+what to do without the domain, with default or required anywhere in it, is left
+to do it, and so is one that starts with anything else.
+
+The control plane's chart has the same check, in
+deploy/selfhosted/work/platform/templates/domains.yaml: change both together.
+*/ -}}
+{{- range $name := list "controlPlaneDomain" "regionDomain" }}
+  {{- if not (index $.Values.global $name) }}
+    {{- $printed := printf "\\{\\{-?\\s*\\$?\\.Values\\.global\\.%s\\s*(\\|[^}]*)?-?\\}\\}" $name }}
+    {{- range $expr := regexFindAll $printed (toJson $.Values) -1 }}
+      {{- if not (regexMatch "\\b(default|required)\\b" $expr) }}
+        {{- fail (printf "global.%s is empty, and a setting builds its address from it. Set it to your domain, such as catalyst.example.com, with no https:// and no port." $name) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

@@ -172,6 +172,35 @@ tests:
           path: spec.secretName
           value: rel-gateway-tls
 
+  # macOS and iOS refuse a TLS server certificate that has no serverAuth
+  # extended key usage, even from a CA they trust; cert-manager adds none
+  # unless asked.
+  - it: selfSigned certificate is issued for TLS server use
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: selfSigned
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.usages
+          value: ["server auth", "digital signature", "key encipherment"]
+
+  - it: issuer certificate is issued for TLS server use
+    set:
+      join_token: "test-token"
+      gateway.tls.enabled: true
+      gateway.tls.source: issuer
+      gateway.tls.issuerRef.name: letsencrypt
+      gateway.tls.dnsNames: ["*.myregion.example.com"]
+    template: gateway/certificate.yaml
+    asserts:
+      - equal:
+          path: spec.usages
+          value: ["server auth", "digital signature", "key encipherment"]
+
   - it: issuer accepts a namespaced Issuer
     set:
       join_token: "test-token"

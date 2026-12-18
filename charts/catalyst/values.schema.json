@@ -285,6 +285,14 @@
                         }
                     }
                 },
+                "controlPlaneDomain": {
+                    "$ref": "#/definitions/domain",
+                    "description": "The domain of a control plane you run yourself. It is for other values to build addresses from, and the chart refuses one that does while this is empty."
+                },
+                "regionDomain": {
+                    "$ref": "#/definitions/domain",
+                    "description": "The domain this region's gateway answers on. It is for other values to build addresses from, and the chart refuses one that does while this is empty."
+                },
                 "control_plane_url": {
                     "type": "string",
                     "default": "catalyst-cloud.r1.diagrid.io:443",
@@ -468,6 +476,35 @@
                                             "type": "array",
                                             "default": [],
                                             "description": "With create: false, the servers after the one in .external, in shard order. Each takes a name, which must never change, and the fields of .external.",
+                                            "items": {
+                                                "type": "object",
+                                                "required": [
+                                                    "name"
+                                                ],
+                                                "properties": {
+                                                    "name": {
+                                                        "type": "string"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                "workflow_views": {
+                                    "type": "object",
+                                    "description": "Moves the workflow views of every project created from now on off its database onto servers of their own: one server holds them all, several spread them by run. A project keeps the servers it was created with. Off by default. Maps to agent.config.project.postgresql_shards.workflow_views.",
+                                    "properties": {
+                                        "count": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 64,
+                                            "default": 0,
+                                            "description": "With create: true, the number of self-hosted PostgreSQL instances the agent creates for the views, beside the shared one. 0 is off."
+                                        },
+                                        "external": {
+                                            "type": "array",
+                                            "default": [],
+                                            "description": "With create: false, the servers, in order. Each takes a name, which must never change, and the fields of .external.",
                                             "items": {
                                                 "type": "object",
                                                 "required": [
@@ -826,17 +863,43 @@
                                 }
                             }
                         },
+                        "region_usage": {
+                            "type": "object",
+                            "description": "Region CPU-usage collector: samples the CPU of the region's Catalyst workloads from the cluster's metrics-server and serves it on the agent's /metrics.",
+                            "properties": {
+                                "enabled": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "Turn the collector on. Needs the metrics.k8s.io API in the cluster, and grants the agent read on metrics.k8s.io pods and patch on namespaces."
+                                }
+                            }
+                        },
                         "sidecar": {
                             "type": "object",
                             "properties": {
                                 "image_digest": {
                                     "$ref": "#/definitions/imageDigest"
+                                },
+                                "enable_proxy": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "Proxy-mode switch passed to every sidecar. Current sidecars always run in proxy mode and do not read it."
                                 }
                             }
                         },
                         "internal_dapr": {
                             "type": "object",
                             "properties": {
+                                "scheduler": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fs_group": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "description": "securityContext.fsGroup for the Dapr scheduler pod, etcd backend only. Unset leaves the platform to assign one, as OpenShift does; 65532 suits storage drivers that mount the volume root-owned."
+                                        }
+                                    }
+                                },
                                 "disable_root_dapr_ha": {
                                     "type": "boolean",
                                     "description": "Run root Dapr's operator, sentry and placement with one replica each instead of three. For evaluation regions."
@@ -856,7 +919,7 @@
                                     "properties": {
                                         "catalyst_operator": {
                                             "type": "boolean",
-                                            "description": "Run the region's Dapr operator from the Catalyst operator in the consolidated image, which reads only in project namespaces. false runs the Dapr fork's operator. Needs global.consolidated_image.enabled."
+                                            "description": "Run the region's Dapr operator from the Catalyst operator in the image the agent runs from (catalyst-all or cra-agent), which reads only in project namespaces. false runs the Dapr fork's operator. Needs an agent image that names its registry."
                                         },
                                         "read_secrets": {
                                             "type": "boolean",
@@ -1742,6 +1805,12 @@
         }
     ],
     "definitions": {
+        "domain": {
+            "type": "string",
+            "default": "",
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+)?$",
+            "description": "A lowercase DNS name with at least one dot, with no scheme and no port, or empty."
+        },
         "priorityClassName": {
             "type": "string",
             "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",

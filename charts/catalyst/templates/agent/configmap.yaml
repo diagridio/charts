@@ -38,7 +38,10 @@
 {{- $_ := set $agentConfig.project "default_managed_state_store_type" $resolved.stateStore.type -}}
 {{- if $resolved.stateStore.selfhosted -}}{{- $_ := set $agentConfig.project "selfhosted_postgresql" $resolved.stateStore.selfhosted -}}{{- end -}}
 {{- if $resolved.stateStore.external -}}{{- $_ := set $agentConfig.project "external_postgresql" $resolved.stateStore.external -}}{{- end -}}
-{{- if $resolved.stateStore.workflowStateShards -}}{{- $_ := set $agentConfig.project "postgresql_shards" (dict "workflows" $resolved.stateStore.workflowStateShards) -}}{{- end -}}
+{{- $pgShards := dict -}}
+{{- if $resolved.stateStore.workflowStateShards -}}{{- $_ := set $pgShards "workflows" $resolved.stateStore.workflowStateShards -}}{{- end -}}
+{{- if $resolved.stateStore.workflowViews -}}{{- $_ := set $pgShards "workflow_views" $resolved.stateStore.workflowViews -}}{{- end -}}
+{{- if $pgShards -}}{{- $_ := set $agentConfig.project "postgresql_shards" $pgShards -}}{{- end -}}
 {{- $_ := set $agentConfig.project "default_managed_pubsub_type" $resolved.pubsub.type -}}
 {{- if $resolved.pubsub.selfhosted -}}{{- $_ := set $agentConfig.project "selfhosted_kafka" $resolved.pubsub.selfhosted -}}{{- end -}}
 {{- /* The Kafka the agent creates pulls apache/kafka from the mirror too. */ -}}
@@ -257,21 +260,30 @@
 {{- $_ := set $injector "pull_policy" ($injector.pull_policy | default "IfNotPresent") -}}
 {{- $_ := set $agentConfig "identity_injector" $injector -}}
 {{- /* The Dapr operator (CAP-2985). internal_dapr.operator.catalyst_operator
-       is a chart-only switch: with it on and the consolidated image in use,
-       the agent is given internal_dapr.operator.image, the very image it runs
-       from (the same catalyst.image call as agent/deployment.yaml, so the
-       registry mirror and digest pin carry over), and runs /dapr-operator
-       from it in root Dapr's dapr-operator Deployment. Without an image the
-       agent runs the Dapr fork's operator. An image set by hand is kept,
-       unless catalyst_operator is false: then the fork's operator runs
-       whatever else is set, so switching back is always one value. */ -}}
+       is a chart-only switch: with it on, the agent is given
+       internal_dapr.operator.image, the very image it runs from (the same
+       catalyst.image call as agent/deployment.yaml, so the registry mirror and
+       digest pin carry over): catalyst-all, or cra-agent without the
+       consolidated image. Both ship /dapr-operator, which the agent runs in
+       root Dapr's dapr-operator Deployment. The agent takes only a reference
+       that names its registry (OperatorConfig.Validate: a first path part
+       with a "." or ":", or localhost), so an agent image without one gives
+       no image rather than an agent that refuses its config.
+       Without an image the agent runs the Dapr fork's operator. An image set
+       by hand is kept, unless catalyst_operator is false: then the fork's
+       operator runs whatever else is set, so switching back is always one
+       value. */ -}}
 {{- $operator := $agentConfig.internal_dapr.operator | default dict -}}
 {{- $catalystOperator := ne (toString (dig "catalyst_operator" true $operator)) "false" -}}
 {{- $_ := unset $operator "catalyst_operator" -}}
 {{- if not $catalystOperator -}}
   {{- $_ := unset $operator "image" -}}
-{{- else if and (not $operator.image) .Values.global.consolidated_image.enabled -}}
-  {{- $_ := set $operator "image" (include "catalyst.image" (dict "image" .Values.agent.image "consolidated" .Values.global.consolidated_image "global" .Values.global.image "context" .)) -}}
+{{- else if not $operator.image -}}
+  {{- $agentImage := include "catalyst.image" (dict "image" .Values.agent.image "consolidated" .Values.global.consolidated_image "global" .Values.global.image "context" .) -}}
+  {{- $host := first (splitList "/" $agentImage) -}}
+  {{- if and (contains "/" $agentImage) (or (contains "." $host) (contains ":" $host) (eq $host "localhost")) -}}
+    {{- $_ := set $operator "image" $agentImage -}}
+  {{- end -}}
 {{- end -}}
 {{- if $operator -}}
   {{- $_ := set $agentConfig.internal_dapr "operator" $operator -}}

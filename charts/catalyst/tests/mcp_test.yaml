@@ -3,6 +3,7 @@ templates:
   - mcp/deployment.yaml
   - mcp/service.yaml
   - mcp/serviceaccount.yaml
+  - mcp/org-status-configmap.yaml
 
 tests:
   - it: should render nothing by default
@@ -530,3 +531,208 @@ tests:
               optional: true
           any: true
         template: mcp/deployment.yaml
+
+  # An on-behalf-of credential names an organization the control plane's own
+  # lookup cannot read, so with --edge-auth-obo catalyst-mcp reads that
+  # organization's status as itself: it takes an identity as App ID catalyst-mcp
+  # from the region's Sentry, and the control plane serves it the status.
+  - it: should give catalyst-mcp its own identity to read organization status with --edge-auth-obo
+    set:
+      join_token: "test-token"
+      mcp.enabled: true
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--org-status-config=/etc/catalyst-mcp/org-status/config.yaml"
+        template: mcp/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["dapr.io/app-id"]
+          value: catalyst-mcp
+        template: mcp/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["dapr.io/config"]
+          value: catalyst
+        template: mcp/deployment.yaml
+      - exists:
+          path: spec.template.metadata.annotations["checksum/org-status-config"]
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: org-status-config
+            mountPath: /etc/catalyst-mcp/org-status
+            readOnly: true
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sentry-identity-token
+            mountPath: /var/run/secrets/dapr.io/sentrytoken
+            readOnly: true
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: trust-bundle
+            mountPath: /var/run/secrets/diagrid.io/trust
+            readOnly: true
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: org-status-config
+            configMap:
+              name: catalyst-mcp-org-status-config
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: trust-bundle
+            configMap:
+              name: ca-certificates-bundle
+        template: mcp/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sentry-identity-token
+            projected:
+              defaultMode: 420
+              sources:
+                - serviceAccountToken:
+                    audience: dapr.io/sentry
+                    expirationSeconds: 7200
+                    path: token
+        template: mcp/deployment.yaml
+
+  - it: should keep the user's pod annotations beside the identity
+    set:
+      join_token: "test-token"
+      mcp.enabled: true
+      mcp.podAnnotations:
+        example.com/keep: "yes"
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["example.com/keep"]
+          value: "yes"
+        template: mcp/deployment.yaml
+      - equal:
+          path: spec.template.metadata.annotations["dapr.io/app-id"]
+          value: catalyst-mcp
+        template: mcp/deployment.yaml
+
+  # The config is the control plane and Sentry the other region services read,
+  # so a region that reaches its control plane through a dial address, or runs
+  # its Sentry in another namespace, reads the status the same way.
+  - it: should tell catalyst-mcp where the control plane and Sentry are
+    set:
+      join_token: "test-token"
+      mcp.enabled: true
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+      global.control_plane_url: cp.example.com:443
+      global.control_plane_namespace: diagrid-cp
+      global.control_plane_dial_address: lb.example.com:443
+      global.namespaces.dapr: dapr-system
+    release:
+      namespace: cra-agent
+    asserts:
+      - isKind:
+          of: ConfigMap
+        template: mcp/org-status-configmap.yaml
+      - equal:
+          path: metadata.name
+          value: catalyst-mcp-org-status-config
+        template: mcp/org-status-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'control_plane_url: cp.example.com:443'
+        template: mcp/org-status-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'control_plane_namespace: diagrid-cp'
+        template: mcp/org-status-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'control_plane_dial_address: lb.example.com:443'
+        template: mcp/org-status-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'endpoint: dapr-sentry.dapr-system.svc.cluster.local:443'
+        template: mcp/org-status-configmap.yaml
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'trust_anchors_file: /var/run/secrets/diagrid.io/trust/ca.crt'
+        template: mcp/org-status-configmap.yaml
+
+  - it: should take no identity without --edge-auth-obo
+    set:
+      join_token: "test-token"
+      mcp.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: mcp/org-status-configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--org-status-config=/etc/catalyst-mcp/org-status/config.yaml"
+        template: mcp/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["dapr.io/app-id"]
+        template: mcp/deployment.yaml
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+        template: mcp/deployment.yaml
+
+  - it: should take no identity when mcp.orgStatus.enabled is false
+    set:
+      join_token: "test-token"
+      mcp.enabled: true
+      mcp.orgStatus.enabled: false
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+      agent.config.internal_dapr.sentry.oidc.idp_federation_enabled: true
+      agent.config.internal_dapr.sentry.oidc.mtls.enabled: true
+      agent.config.internal_dapr.sentry.oidc.mcp_audience_check_enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: mcp/org-status-configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--org-status-config=/etc/catalyst-mcp/org-status/config.yaml"
+        template: mcp/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations["dapr.io/app-id"]
+        template: mcp/deployment.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: org-status-config
+            configMap:
+              name: catalyst-mcp-org-status-config
+          any: true
+        template: mcp/deployment.yaml
+
+  - it: should render no org status config when catalyst-mcp is not installed
+    set:
+      join_token: "test-token"
+      mcp.enabled: false
+      mcp.extraArgs:
+        - "--edge-auth-obo"
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: mcp/org-status-configmap.yaml

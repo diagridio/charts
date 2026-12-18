@@ -229,6 +229,13 @@ global:
     # refuses to start with another, because every project's namespace and
     # workflow history live under it.
     projectPrefix: prj-
+  # controlPlaneDomain is the domain of a control plane you run yourself, and
+  # regionDomain the one this region's gateway answers on. They are for your
+  # values file to build addresses from, as in
+  # "https://{{ .Values.global.controlPlaneDomain }}", and the chart refuses one
+  # that does while the domain is empty. Leave them empty with Diagrid Cloud.
+  controlPlaneDomain: ""
+  regionDomain: ""
   # Global control plane URL
   control_plane_namespace: controlplane
   control_plane_url: catalyst-cloud.r1.diagrid.io:443
@@ -428,6 +435,24 @@ global:
         #   - name: shard-1
         #     auth_type: connectionString
         #     existing_secret_name: catalyst-postgres-shard-1
+        #     existing_secret_namespace: catalyst
+        external: []
+      # workflow_views moves the workflow views (the tables runs are listed
+      # and searched from) of every project created from now on off its
+      # database onto servers of their own: one server holds them all,
+      # several spread them by run. A project keeps the servers it was created
+      # with. Off by default. Maps to
+      # agent.config.project.postgresql_shards.workflow_views.
+      workflow_views:
+        # With create: true, the number of self-hosted Postgres instances the
+        # agent creates for them beside the one above, with the same
+        # .selfhosted settings. 0 is off.
+        count: 0
+        # With create: false, the servers, in order. Each takes a name, which
+        # must never change, and the fields of .external:
+        #   - name: views-0
+        #     auth_type: connectionString
+        #     existing_secret_name: catalyst-postgres-views-0
         #     existing_secret_namespace: catalyst
         external: []
   # Kafka backs the managed pub/sub. By DEFAULT it is disabled (Catalyst pub/sub
@@ -650,6 +675,17 @@ agent:
     gateway_probe:
       enabled: true
       interval_in_sec: 30
+    # region_usage samples the CPU that the region's Catalyst workloads use,
+    # in project namespaces and in the agent's own infrastructure namespaces,
+    # from the cluster's metrics-server, and serves the totals as
+    # cra_resource_cpu_millicores on the agent's /metrics. Off by default. Turn
+    # it on only where the cluster serves the metrics.k8s.io API; on a cluster
+    # with no metrics-server, also set metrics-server.enabled. Turning it on
+    # grants the agent read on metrics.k8s.io pods and patch on namespaces (see
+    # "1. Agent" under RBAC in README.md). Left commented out so the key only
+    # reaches the agent when you set it.
+    # region_usage:
+    #   enabled: false
     placement:
       # max_project_count configures the maximum number of projects that can be handled by the agent.
       # this is a limit internal to this catalyst installation that helps prevent resource exhaustion.
@@ -827,6 +863,13 @@ agent:
       log_level: info
       # default to disable API validation because ingress could be not configured by users
       skip_api_validation: true
+      # enable_proxy is passed to every sidecar as its proxy-mode switch: the
+      # sidecar owns its public ports and forwards to the Dapr runtime, so a
+      # config reload can swap runtimes without dropping connections. Current
+      # sidecars always run that way and do not read this setting, so changing
+      # it has no effect. Defaults to false. Left commented out so the key
+      # only reaches the agent when you set it.
+      # enable_proxy: false
       # use_public_identity is an escape hatch that makes sidecars in this
       # region surface their public (Diagrid/controlplane) Sentry identity
       # instead of the in-region one, matching the default behavior of
@@ -863,7 +906,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"sidecar\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the sidecar image version
-      image_tag: "1.139.0"
+      image_tag: "1.139.1"
       # image_digest pins the sidecar to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -964,7 +1007,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-otel-collector\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the otel collector image version
-      image_tag: "1.139.0"
+      image_tag: "1.139.1"
       # image_digest pins the otel collector to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -1093,14 +1136,15 @@ agent:
       operator:
         # catalyst_operator runs the region's Dapr operator, root Dapr's
         # dapr-operator Deployment in root-dapr-system, from the Catalyst
-        # operator: /dapr-operator in the consolidated image the agent runs
-        # from. It reads Dapr resources only in project namespaces, through
-        # the RoleBinding the agent creates in each, where the Dapr fork's
+        # operator: /dapr-operator in the image the agent runs from,
+        # catalyst-all or, without the consolidated image, cra-agent. It
+        # reads Dapr resources only in project namespaces, through the
+        # RoleBinding the agent creates in each, where the Dapr fork's
         # operator reads them across the cluster. false runs the fork's
         # operator, even with an operator image set. The region keeps the
         # fork operator's cluster-wide ClusterRole either way, so switching
-        # back is a values change. It needs global.consolidated_image.enabled
-        # and a Dapr chart (chart_version above) from
+        # back is a values change. It needs an agent image that names its
+        # registry and a Dapr chart (chart_version above) from
         # 1.20.0-20261201-catalyst.2 on; otherwise the region runs the fork's
         # operator. See "Dapr operator" in README.md.
         catalyst_operator: true
@@ -1155,6 +1199,15 @@ agent:
         # etcd tuning (only used when backend_type: etcd).
         # storage_class: ""
         storage_size: 8Gi
+        # fs_group sets the scheduler pod's securityContext.fsGroup (etcd
+        # backend only). The scheduler runs as non-root, and most cloud CSI
+        # drivers mount its volume root-owned, so without an fsGroup it cannot
+        # create its data directory and the Dapr install fails. Unset by
+        # default, because OpenShift assigns an fsGroup from the namespace
+        # range and must be allowed to. Set 65532, the Dapr images' group, on a
+        # cluster whose storage driver needs it. Left commented out so the key
+        # only reaches the agent when you set it.
+        # fs_group: 65532
         # placement_enabled serves actor placement from the scheduler, and the
         # placement service is no longer deployed. Sidecars on an older Dapr,
         # and a passive region-group member whose PostgreSQL is a read-only
@@ -1165,7 +1218,7 @@ agent:
           registry: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public
           # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
           name: "{{ ternary .Values.global.consolidated_image.repository \"private-sentry\" .Values.global.consolidated_image.enabled }}"
-          tag: "1.139.0"
+          tag: "1.139.1"
           # digest pins the private sentry to an immutable content digest
           # ("sha256:<64 hex>"), which wins over tag. Empty = pin by tag.
           # global.consolidated_image.digest, when set, overrides this.
@@ -1323,7 +1376,7 @@ agent:
     # Example: "diagrid/cra-agent" or "cra-agent"
     repository: cra-agent
     # tag is the image tag/version to use
-    tag: "1.139.0"
+    tag: "1.139.1"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1499,7 +1552,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: identity-injector
       # tag is the image tag/version to use
-      tag: "1.139.0"
+      tag: "1.139.1"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1534,7 +1587,11 @@ gateway:
       registry: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy
       # repository is the image name/path within the registry.
       repository: envoyproxy/envoy
-      # tag is the image tag/version to use
+      # tag is the image tag/version to use. Do not go below 1.38.0, the version
+      # verified to accept the X25519MLKEM768 key exchange group: the gateway's
+      # HTTPS listener and the xDS link (templates/gateway/configmap.yaml) name it
+      # in ecdh_curves, and an Envoy that does not know it rejects the listener
+      # and cannot start its xDS connection.
       tag: distroless-v1.38.0
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
@@ -1656,7 +1713,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: catalyst-gateway
       # tag is the image tag/version to use
-      tag: "1.139.0"
+      tag: "1.139.1"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1809,7 +1866,7 @@ management:
     # Deprecated: This field supports template evaluation for backwards compatibility.
     repository: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-management\" .Values.global.consolidated_image.enabled }}"
     # tag is the image tag/version to use
-    tag: "1.139.0"
+    tag: "1.139.1"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1983,6 +2040,19 @@ mcp:
   consoleUrl: ""
   # upstreamTimeout bounds each proxied Management API call (Go duration).
   upstreamTimeout: 30s
+  # orgStatus gives catalyst-mcp its own workload identity (App ID catalyst-mcp,
+  # in the release namespace) to read whether an organization is blocked, being
+  # deleted or has no Catalyst plan, from the control plane over mTLS. Only used
+  # with --edge-auth-obo in mcp.extraArgs, whose credentials the control plane's
+  # own lookup cannot read: with it, an on-behalf-of credential for such an
+  # organization is refused. It needs a control plane that serves the status; a
+  # read that fails is judged on the last answer under an hour old, and
+  # otherwise admitted with a warning.
+  #
+  # Set enabled: false to skip it: on-behalf-of credentials are then admitted
+  # without that check, and the pod takes no identity.
+  orgStatus:
+    enabled: true
   # insecureSkipVerify disables upstream TLS verification. Not needed for the
   # derived in-cluster http:// base URL; only for an https:// baseUrl with a
   # certificate the pod does not trust (local development).
@@ -2047,7 +2117,7 @@ mcp:
     # OpenAPI spec, so this component never uses global.consolidated_image.
     repository: catalyst-mcp
     # tag is the image tag/version to use
-    tag: "1.139.0"
+    tag: "1.139.1"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.

@@ -1,0 +1,57 @@
+suite: Test agent config keys that reach the agent only when set
+templates:
+  - agent/configmap.yaml
+
+tests:
+  # values.yaml declares these keys commented out, so an install that sets none
+  # of them renders the same ConfigMap as before they were declared and the
+  # agent applies its own default: region_usage off, enable_proxy false, and no
+  # scheduler fsGroup.
+  - it: sends none of them by default
+    set:
+      join_token: "test-token"
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "region_usage"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "enable_proxy"
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: "fs_group"
+
+  - it: passes region_usage.enabled to the agent when set
+    set:
+      join_token: "test-token"
+      agent.config.region_usage.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "region_usage:\\n\\s+enabled: true"
+
+  - it: passes sidecar.enable_proxy to the agent when set
+    set:
+      join_token: "test-token"
+      agent.config.sidecar.enable_proxy: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "enable_proxy: true"
+
+  - it: passes internal_dapr.scheduler.fs_group to the agent when set
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.scheduler.backend_type: etcd
+      agent.config.internal_dapr.scheduler.fs_group: 65532
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "fs_group: 65532"
+
+  - it: rejects a negative scheduler fs_group
+    set:
+      join_token: "test-token"
+      agent.config.internal_dapr.scheduler.fs_group: -1
+    asserts:
+      - failedTemplate: {}

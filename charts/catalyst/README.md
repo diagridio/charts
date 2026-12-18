@@ -223,7 +223,7 @@ The agent installs the region's Dapr control plane into `global.namespaces.dapr`
 | Service | API group | Resources | Verbs | Why it is required |
 |---------|-----------|-----------|-------|--------------------|
 | operator | dapr.io | `components`, `configurations`, `subscriptions`, `resiliencies`, `httpendpoints`, `mcpservers`, `workflowaccesspolicies` | get, list, watch | Serves every project's Dapr resources to its sidecars. |
-| operator | `""` | `secrets` | get, list, watch | Resolves the Secrets that components reference. |
+| operator | `""` | `secrets` | get, list, watch | *(unless `agent.config.internal_dapr.operator.read_secrets` is `false`; see [Dapr operator Secret reads](#dapr-operator-secret-reads))* Resolves the Secrets that components reference. |
 | operator | `""`, apps | `pods`, `services`, `services/finalizers`, `deployments`, `deployments/finalizers`, `statefulsets`, `statefulsets/finalizers` | get, list, watch | Reads the workloads and Services the Dapr resources apply to. |
 | scheduler | `""` | `namespaces` | get, list, watch | Watches namespaces, to drop the jobs of one that is deleted. |
 | Sentry | authentication.k8s.io | `tokenreviews` | create | Validates the ServiceAccount token a sidecar presents for its certificate. |
@@ -475,7 +475,7 @@ The chart deploys these with its default values:
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Catalyst** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Consolidated Catalyst services image |
+| **Catalyst** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.1` | Consolidated Catalyst services image |
 | **Alpine k8s** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/alpine/k8s:1.36.0` | Utility image used by Helm install and cleanup hooks |
 | **Envoy Proxy** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/envoyproxy/envoy:distroless-v1.38.0` | Envoy proxy for gateway |
 | **Piko** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/diagrid-piko:v1.0.2` | Piko reverse tunneling service |
@@ -486,10 +486,10 @@ The agent deploys these into the cluster after installation:
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Catalyst Dapr server, injected into application pods |
-| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | OTel collector for telemetry |
-| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.0` | Catalyst Dapr certificate authority |
-| **Dapr Control Plane (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/dapr:1.20.0-20261207-catalyst.2` | Catalyst Dapr control plane services |
+| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.1` | Catalyst Dapr server, injected into application pods |
+| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.1` | OTel collector for telemetry |
+| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-all:1.139.1` | Catalyst Dapr certificate authority |
+| **Dapr Control Plane (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/dapr:1.20.0-20261217-catalyst.1` | Catalyst Dapr control plane services |
 | **JWT Key Rotation** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/k8s-tools:1.0.0` | Rotates the signing keys for workload JWTs |
 
 #### Optional Images
@@ -498,15 +498,15 @@ With `global.consolidated_image.enabled: false` the separate images replace `cat
 
 | Component | Default Image | Description |
 |-----------|--------------|-------------|
-| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/sidecar:1.139.0` | Catalyst Dapr server, injected into application pods |
-| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-otel-collector:1.139.0` | OTel collector for telemetry |
-| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/private-sentry:1.139.0` | Catalyst Dapr certificate authority |
+| **Dapr Server** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/sidecar:1.139.1` | Catalyst Dapr server, injected into application pods |
+| **OpenTelemetry Collector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-otel-collector:1.139.1` | OTel collector for telemetry |
+| **Dapr Sentry (Catalyst)** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/private-sentry:1.139.1` | Catalyst Dapr certificate authority |
 | **Kafka** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/apache/kafka:4.3.2` | The Kafka the agent runs for managed pub/sub |
-| **Catalyst Agent** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:1.139.0` | Catalyst agent service |
-| **Gateway Identity Injector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/identity-injector:1.139.0` | Identity injection service |
-| **Gateway Control Plane** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-gateway:1.139.0` | Gateway control plane service |
-| **Catalyst Management** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-management:1.139.0` | Catalyst management service |
-| **Catalyst MCP** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-mcp:1.139.0` | Catalyst MCP server |
+| **Catalyst Agent** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/cra-agent:1.139.1` | Catalyst agent service |
+| **Gateway Identity Injector** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/identity-injector:1.139.1` | Identity injection service |
+| **Gateway Control Plane** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-gateway:1.139.1` | Gateway control plane service |
+| **Catalyst Management** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-management:1.139.1` | Catalyst management service |
+| **Catalyst MCP** | `us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/catalyst-mcp:1.139.1` | Catalyst MCP server |
 <!-- END GENERATED IMAGES -->
 
 #### Add-on Images
@@ -619,7 +619,7 @@ agent:
 
 For an end-to-end walkthrough using `cert-manager` and `trust-manager` to provision these certificates, see the [Dapr PKI guide](../../guides/dapr-pki/README.md).
 
-The members of a [region group](https://docs.diagrid.io/operate/platform-operations/region-groups) that signs workflow history share one root here, each with its own intermediate. A region records its trust anchors on its first join, so this has to be in place before the regions join the group.
+The members of a [region group](https://docs.diagrid.io/operate/platform-operations/multi-region/#requirements) that signs workflow history share one root here, each with its own intermediate. A region records its trust anchors on its first join, so this has to be in place before the regions join the group.
 
 ### Workload Identity Federation (JWT-SVID Audiences)
 
@@ -824,28 +824,47 @@ The Dapr control plane the agent installs in `global.namespaces.dapr` runs three
 
 #### Dapr operator
 
-The region's Dapr operator, the `dapr-operator` Deployment in `global.namespaces.dapr`, runs the Catalyst operator: `/dapr-operator` in the consolidated image the agent runs from. It serves the Dapr operator API that sidecars call, on the same Service and port and under the same identity as the Dapr fork's operator, and it reads Dapr resources only in project namespaces, through the RoleBinding the agent creates in each (see [Dapr control plane](#6-dapr-control-plane)).
+The region's Dapr operator, the `dapr-operator` Deployment in `global.namespaces.dapr`, runs the Catalyst operator: `/dapr-operator` in the image the agent runs from, `catalyst-all` or, with `global.consolidated_image.enabled: false`, `cra-agent`. Both ship it. It serves the Dapr operator API that sidecars call, on the same Service and port and under the same identity as the Dapr fork's operator, and it reads Dapr resources only in project namespaces, through the RoleBinding the agent creates in each (see [Dapr control plane](#6-dapr-control-plane)).
 
 Because the operator runs from the agent's own image, every agent upgrade changes the image of the `dapr-operator` Deployment and restarts its pods, even when the Dapr chart version stays the same. With HA on, the three replicas restart one at a time, so the operator API stays available, but each sidecar reconnects its operator stream once per agent release. Before the Catalyst operator, an agent upgrade that kept the Dapr chart left the operator running.
 
-`agent.config.internal_dapr.operator.catalyst_operator: false` runs the Dapr fork's operator instead, even when `agent.config.internal_dapr.operator.image` is set. A region without the consolidated image (`global.consolidated_image.enabled: false`) runs the fork's operator too, because the Catalyst operator ships only in that image. So does a region whose `agent.config.internal_dapr.chart_version` pins a Dapr chart older than `1.20.0-20261201-catalyst.2`, which cannot run another program in the `dapr-operator` Deployment; the agent logs a warning saying so when it starts. The fork operator's cluster-wide ClusterRole stays bound either way, so switching in either direction is a values change and the agent's next pass applies it.
+`agent.config.internal_dapr.operator.catalyst_operator: false` runs the Dapr fork's operator instead, even when `agent.config.internal_dapr.operator.image` is set. An agent image that names no registry (`agent.image.registry` and `global.image.registry` both empty) runs the fork's operator too, because the agent takes only an operator image that names its registry: set `agent.config.internal_dapr.operator.image` to the agent's image under a name that does. So does a region whose `agent.config.internal_dapr.chart_version` pins a Dapr chart older than `1.20.0-20261201-catalyst.2`, which cannot run another program in the `dapr-operator` Deployment; the agent logs a warning saying so when it starts. The fork operator's cluster-wide ClusterRole stays bound either way, so switching in either direction is a values change and the agent's next pass applies it.
 
 #### Dapr operator Secret reads
 
-A Diagrid-managed state store or pub/sub keeps its credentials in the project's managed secret store and names that store in `auth.secretStore`, so the sidecar reads them itself. It falls back to a Kubernetes Secret in the project namespace, read by the Dapr operator, in three cases:
+`agent.config.internal_dapr.operator.read_secrets` (default `true`) says whether the region's Dapr operator may read Kubernetes Secrets. With `true`, the operator's ClusterRole grants `get`, `list` and `watch` on Secrets, and its per-namespace grant gives it `get` on Secrets in each project namespace (see [Dapr control plane](#6-dapr-control-plane)). The operator uses them to resolve a `secretKeyRef` on a resource that names no secret store, or names the `kubernetes` one.
+
+Values Diagrid manages work with either setting, because the operator never reads them:
+
+- **A plain tracing header value.** Diagrid stores it as a managed secret. The region's management sends it to the sidecar, which applies it when the Dapr runtime loads its Configuration, so the Configuration resource holds the header's name only. A new value reaches running sidecars with no restart.
+- **A Diagrid-managed state store's or pub/sub's credentials.** They are kept in the project's managed secret store, which the component names in `auth.secretStore`, so the sidecar reads them itself.
+- **An HTTP endpoint's client TLS documents given as values.** The root CA, client certificate and private key are kept in the project's managed secret store too, and the endpoint names it in `auth.secretStore`. See [HTTP endpoint client TLS](#http-endpoint-client-tls). The region's secrets provider must give a project a managed secret store: with `global.secrets.provider: inmemory` the agent fails such an endpoint's reconcile instead.
+
+The managed state store or pub/sub falls back to a Kubernetes Secret in the project namespace, read by the Dapr operator, in three cases:
 
 - **The region is in a region group.** Its members share one database, and the passive member cannot write to it.
 - **The region's management does not yet serve the API that writes the credentials.** This happens while the agent is upgraded before management, or when a region skips releases. A later reconcile moves the component once management is upgraded.
 - **The region's secrets provider gives a project no managed secret store.** This is `global.secrets.provider: inmemory`, which is also the agent's own default when no provider is configured.
 
-`agent.config.internal_dapr.operator.read_secrets` (default `true`) says whether the operator may read Kubernetes Secrets at all. With `false`, the agent never falls back: in each case it fails the component's reconcile with a reason naming this setting, and the release already deployed stays as it was. A region in a region group needs `true`.
+With `false`, the agent never falls back: in each case it fails the component's reconcile with a reason naming this setting, and the release already deployed stays as it was. A region in a region group needs `true`.
 
 With `false`, the region also:
 
-- renders the operator's ClusterRole without its `secrets` rule;
-- reports the setting to Diagrid, which then refuses a tracing header `secretKeyRef` or `envRef`, and an HTTP endpoint `clientTLS`, in the region's projects. Set a tracing header's value directly instead: Diagrid stores it as a managed secret;
+- renders the operator's ClusterRole and its per-namespace grant without a `secrets` rule;
+- reports the setting to Diagrid, which then refuses a tracing header `secretKeyRef` or `envRef`, and an HTTP endpoint `clientTLS` document given as a `secretKeyRef`, in the region's projects. Give the value directly instead: Diagrid stores it as a managed secret;
 - cannot join a region group. A region already in one keeps its membership, and the group's status warns until the setting is `true` again;
 - refuses to apply a Configuration, HTTP endpoint or MCP server stored earlier that still carries a reference the operator would resolve, and reports it failed with the reason.
+
+#### HTTP endpoint client TLS
+
+An HTTP endpoint's `clientTLS` holds up to three PEM documents: `rootCA`, the CA its apps trust for the server's certificate, and `certificate` and `privateKey`, the client certificate and key they present for mutual TLS. Give each document in one of two forms, the same form for all of them:
+
+- **As a value** (`value`). Diagrid stores the documents as a managed secret in the project's managed secret store, and the sidecar reads them from there. The Dapr operator never reads them, so this form works whatever `agent.config.internal_dapr.operator.read_secrets` says, and in a shared region. Every host of the project's regions must run an agent release that supports it; Diagrid refuses the value otherwise. A read returns each document masked unless sensitive values are asked for, and writing the masked value back keeps the stored document.
+- **As a Kubernetes Secret reference** (`secretKeyRef`). The region's Dapr operator reads the Secret in the project namespace. Diagrid accepts it only in a private region whose operator may read Secrets.
+
+`certificate` and `privateKey` given as values go together, and Diagrid checks that they form a key pair and that `rootCA` holds a certificate before storing them.
+
+To rotate a certificate given as a value, write the endpoint again with the new documents, for example a patch that sets only `certificate` and `privateKey`. The apps that use the endpoint load the new documents without a redeploy: the agent re-renders the endpoint, and each sidecar's Dapr runtime reloads when its endpoint changes. A certificate in a Kubernetes Secret is not rolled out this way: updating the Secret changes nothing the sidecar watches, so restart the apps, or change the endpoint, to load it.
 
 #### Gateway probe
 
@@ -1015,10 +1034,51 @@ A project records the names of its servers, so never rename or remove a server a
 the agent refuses to deploy that project's workflow state store until the server is back in the
 list. The user the agent connects to each server as needs the permissions described above.
 
-In a [region group](https://docs.diagrid.io/operate/platform-operations/region-groups), replicate
+In a [region group](https://docs.diagrid.io/operate/platform-operations/multi-region/), replicate
 each of these servers as you replicate the one above, and give every member the same list: the
 same names, in the same order, each pointing at that member's own replica of the server. A member
 accepts writes only when all of its servers do.
+
+##### Moving the workflow views to servers of their own
+
+A project's workflow views, the tables its workflow runs are listed and searched from, are kept
+in its database by default. They can be kept on PostgreSQL servers of their own instead: one
+server holds them all, and several spread them by run. As with the workflow state above, this
+applies to projects created after you set it, and a project keeps the servers it was created on.
+
+With the self-hosted PostgreSQL, `count` is the number of instances for the views. The agent
+creates them in `global.namespaces.postgresql`, with the same `selfhosted` settings, and names
+them `shared-postgresql-views-0`, `shared-postgresql-views-1` and so on:
+
+```yaml
+global:
+  postgresql:
+    shards:
+      workflow_views:
+        count: 2
+```
+
+With an external PostgreSQL, list the servers. Each takes the fields of `external` and a `name`:
+
+```yaml
+global:
+  postgresql:
+    create: false
+    external:
+      existing_secret_name: catalyst-postgres
+      existing_secret_namespace: catalyst
+    shards:
+      workflow_views:
+        external:
+          - name: views-0
+            auth_type: connectionString
+            existing_secret_name: catalyst-postgres-views-0
+            existing_secret_namespace: catalyst
+```
+
+As with the workflow state, never rename or remove a server a project uses, and the user the
+agent connects as needs the same permissions. Projects in a region group keep their views in
+their database, which the group replicates.
 
 #### Scheduler
 
@@ -1066,7 +1126,7 @@ PostgreSQL, set `use_global: false` and provide the connection(s) yourself. Each
 entry in `connections` is one scheduler database; supply several to shard the
 scheduler across databases.
 
-Not for a member of a [region group](https://docs.diagrid.io/operate/platform-operations/region-groups), which keeps `use_global: true`. A group's safety rests on there being one replicated database with one writer, so a dedicated scheduler database adds a second replication stream and a second writer to promote; the control plane reports it as a group warning.
+Not for a member of a [region group](https://docs.diagrid.io/operate/platform-operations/multi-region/#requirements), which keeps `use_global: true`. A group's safety rests on there being one replicated database with one writer, so a dedicated scheduler database adds a second replication stream and a second writer to promote; the control plane reports it as a group warning.
 
 ```yaml
 agent:
@@ -1280,7 +1340,7 @@ global:
 
 #### PostgreSQL Secrets Provider
 
-The PostgreSQL secrets provider stores Catalyst application secrets in a PostgreSQL database using envelope encryption (each secret is encrypted with a data encryption key, which is itself encrypted by a key encryption key). Every member of a [region group](https://docs.diagrid.io/operate/platform-operations/region-groups) must use this provider with the same key encryption key, at the same key version: the encrypted rows replicate between members, and a member holding a different key cannot decrypt them.
+The PostgreSQL secrets provider stores Catalyst application secrets in a PostgreSQL database using envelope encryption (each secret is encrypted with a data encryption key, which is itself encrypted by a key encryption key). Every member of a [region group](https://docs.diagrid.io/operate/platform-operations/multi-region/#requirements) must use this provider with the same key encryption key, at the same key version: the encrypted rows replicate between members, and a member holding a different key cannot decrypt them.
 
 How the members come to hold the same key depends on the cloud. `awskms` names one multi-region KMS key that each region resolves its own replica of, so no key material is copied anywhere — that is what the AWS guide's region group does. On Azure, `azurekeyvault` can serve a group when both regions name the same vault and key (see [Holding the KEK in Azure Key Vault](#holding-the-kek-in-azure-key-vault)); Key Vault does not replicate a key into a second region the way a multi-region KMS key does, so both regions then depend on that one vault being reachable. The alternative, and what the Azure multi-region guide does today, is `kek_provider: "local"` with the **same 64-hex `primary_encryption_key` configured in both regions**. Catalyst compares members on a fingerprint of the material rather than on the value, so two regions holding the same key report one identity and the group raises no mismatch warning. It is a weaker posture than the AWS one: the key sits in a Kubernetes secret in both clusters rather than in a managed KMS. Treat it as key material to be distributed and rotated like any other.
 
@@ -1646,6 +1706,8 @@ Catalyst can propagate the invoking user's identity from an upstream IdP through
 
 **Audience check rule (enforced by the JSON schema and by catalyst-mcp):** `mcp_audience_check_enabled` requires `idp_federation_enabled`, and `--edge-auth-obo` in `mcp.extraArgs` requires `mcp_audience_check_enabled` when `mcp.enabled`. catalyst-mcp accepts an on-behalf-of credential for any audience namespace but the region's system namespaces, `default` and `kube-*`, and only the audience check confirms that namespace is a project's and the audience names a known App ID or MCP server of it. catalyst-mcp also refuses to start with `--edge-auth-obo` unless the agent has recorded the check as on in its `region-details` ConfigMap (`mcp-audience-check-enabled`), which it does at boot when `oidc.enabled`, `idp_federation_enabled` and `mcp_audience_check_enabled` are all on. Until the agent has recorded the region and the check, catalyst-mcp waits in its `wait-for-region-details` init container: on a new install until the region joins, and after an upgrade that first turns the check on until the new agent has booted.
 
+**Organization status (`mcp.orgStatus.enabled`, default `true`):** with `--edge-auth-obo` in `mcp.extraArgs`, catalyst-mcp takes its own workload identity (App ID `catalyst-mcp`, in the release namespace) from the region's Sentry and reads whether an organization is blocked, being deleted or has no Catalyst plan from the control plane over mTLS, so an on-behalf-of credential for such an organization is refused. The control plane must serve that status to the identity, which needs a control plane release that includes it; until then the read fails, and a failed read is judged on the last answer under an hour old, or admitted with a warning when there is none. The pod gets the Sentry token and trust bundle mounts and a `catalyst-mcp-org-status-config` ConfigMap holding `global.control_plane_*` and `global.sentry`, the same settings management reads. Set `mcp.orgStatus.enabled: false` to skip it: on-behalf-of credentials are then admitted without that check and the pod takes no identity.
+
 **When to enable:**
 - Only in environments that federate at least one IdP tenant. For onebox and cloud envs where Diagrid ships a bootstrap federation via ConfigMap (`catalyst-idp-federation-*`), the values are pre-set; overlays should not override them.
 - BYOC / self-hosted operators enable both flags together after creating their first `IDPFederation` resource via `diagrid idp create`.
@@ -1891,6 +1953,34 @@ kubectl label namespace <app namespace> catalyst.diagrid.io/app-callbacks=true
 A control plane in the same cluster can be dialled by its Service names too; then set
 `global.external_control_plane_url` to its public address, which the sidecars of external App IDs, running outside
 the cluster, send events to in place of `global.control_plane_url`.
+
+To write your control plane's domain once, set `global.controlPlaneDomain` and build the addresses in your values file
+from it. Set `global.regionDomain` to the domain this region answers on:
+
+```yaml
+global:
+  controlPlaneDomain: catalyst.example.com
+  regionDomain: region.catalyst.example.com
+  external_control_plane_url: "catalyst-cloud.{{ .Values.global.controlPlaneDomain }}:443"
+  external_control_plane_dial_address: "{{ .Values.global.controlPlaneDomain }}:443"
+agent:
+  config:
+    otel:
+      loki_endpoint: "https://{{ .Values.global.controlPlaneDomain }}/diagrid/logs/otlp/v1/logs"
+      metrics_endpoint: "https://{{ .Values.global.controlPlaneDomain }}/diagrid/metrics/api/v1/push"
+gateway:
+  corsAllowedOrigins:
+    - "https://{{ .Values.global.controlPlaneDomain }}"
+  tls:
+    dnsNames:
+      - "*.{{ .Values.global.regionDomain }}"
+```
+
+For a region on one hostname (`--shared-project-endpoint`), drop the `*.` from `dnsNames`.
+
+Write both domains in lowercase, with no `https://` and no port: the chart refuses anything else. It also refuses an
+address built from a domain you left empty, unless the expression has its own answer for that, such as `default`. A full
+address in any of the other settings works as before.
 
 ### Managed Domain
 

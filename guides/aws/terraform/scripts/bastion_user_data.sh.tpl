@@ -21,7 +21,7 @@ dnf install -y ec2-instance-connect
 # Add the EKS kubeconfig
 aws eks update-kubeconfig --name ${cluster_name} --region ${aws_region}
 
-# Install Diagrid CLI
-curl -o- https://downloads.diagrid.io/cli/install.sh | bash
+# Install Diagrid CLI. A self-hosted bastion is a customer's machine, and Diagrid does not collect telemetry from it.
+curl -o- https://downloads.diagrid.io/cli/install.sh | DO_NOT_TRACK=1 bash
 sudo mv ./diagrid /usr/local/bin/diagrid
 sudo chmod +x /usr/local/bin/diagrid

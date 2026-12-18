@@ -566,6 +566,8 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
 {{- $ssExternal := dict -}}
 {{- $ssShards := dict -}}
 {{- $gShards := dig "shards" "workflows" dict $gpg -}}
+{{- $ssViews := dict -}}
+{{- $gViews := dig "shards" "workflow_views" dict $gpg -}}
 {{- $legacySSType := $project.default_managed_state_store_type | default "" -}}
 {{- $legacyExtPg := dig "external_postgresql" dict $project -}}
 {{- if or (ne $legacySSType "") (dig "enabled" false $legacyExtPg) -}}
@@ -580,12 +582,18 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
   {{- if gt (int (dig "count" 0 $gShards)) 1 -}}
     {{- $ssShards = dict "count" (int (dig "count" 0 $gShards)) -}}
   {{- end -}}
+  {{- if gt (int (dig "count" 0 $gViews)) 0 -}}
+    {{- $ssViews = dict "count" (int (dig "count" 0 $gViews)) -}}
+  {{- end -}}
 {{- else -}}
   {{- $ssType = "postgresql-shared-external" -}}
   {{- $ssExternal = deepCopy (dig "external" dict $gpg) -}}
   {{- $_ := set $ssExternal "enabled" true -}}
   {{- if dig "external" list $gShards -}}
     {{- $ssShards = dict "external" (dig "external" list $gShards) -}}
+  {{- end -}}
+  {{- if dig "external" list $gViews -}}
+    {{- $ssViews = dict "external" (dig "external" list $gViews) -}}
   {{- end -}}
 {{- end -}}
 {{- /* ---------- Scheduler ---------- */ -}}
@@ -647,7 +655,7 @@ Empty sub-config dicts are falsy in Helm, so callers gate on them with `if`.
   {{- $_ := set $rExternal "enabled" true -}}
 {{- end -}}
 {{- $out := dict
-    "stateStore" (dict "type" $ssType "selfhosted" $ssSelfhosted "external" $ssExternal "workflowStateShards" $ssShards)
+    "stateStore" (dict "type" $ssType "selfhosted" $ssSelfhosted "external" $ssExternal "workflowStateShards" $ssShards "workflowViews" $ssViews)
     "scheduler" (dict "backend_type" $outBackend "managed_postgresql" $outManaged "external_postgresql" $outExternal)
     "pubsub" (dict "type" $psType "selfhosted" $psSelfhosted "external" $psExternal)
     "redis" (dict "type" $rType "selfhosted" $rSelfhosted "external" $rExternal)
@@ -676,6 +684,14 @@ so operators get the error at `helm template` time rather than a CrashLoop later
 {{- end -}}
 {{- if and (dig "external" list $gShards) (ne $r.stateStore.type "postgresql-shared-external") -}}
   {{- fail "global.postgresql.shards.workflows.external lists external PostgreSQL shards, which needs the external state store (global.postgresql.create: false). With the self-hosted state store, set global.postgresql.shards.workflows.count." -}}
+{{- end -}}
+{{- /* So do the workflow views servers (mirrors WorkflowViewsServers.Validate). */ -}}
+{{- $gViews := dig "postgresql" "shards" "workflow_views" dict (.Values.global | default dict) -}}
+{{- if and (gt (int (dig "count" 0 $gViews)) 0) (ne $r.stateStore.type "postgresql-shared-selfhosted") -}}
+  {{- fail "global.postgresql.shards.workflow_views.count creates self-hosted PostgreSQL servers for the workflow views, which needs the self-hosted state store (global.postgresql.create: true). With an external state store, list the servers in global.postgresql.shards.workflow_views.external." -}}
+{{- end -}}
+{{- if and (dig "external" list $gViews) (ne $r.stateStore.type "postgresql-shared-external") -}}
+  {{- fail "global.postgresql.shards.workflow_views.external lists external PostgreSQL servers for the workflow views, which needs the external state store (global.postgresql.create: false). With the self-hosted state store, set global.postgresql.shards.workflow_views.count." -}}
 {{- end -}}
 {{- if and (eq .Values.global.secrets.provider "postgresql") (dig "postgresql" "use_global" false .Values.global.secrets) (eq $r.stateStore.type "postgresql-shared-disabled") -}}
   {{- fail "global.secrets.postgresql.use_global: true keeps secrets in the region's PostgreSQL, which global.postgresql.disabled: true turns off. Either enable it (global.postgresql.disabled: false), or set use_global: false and give the provider its own database (global.secrets.postgresql.connection_string or existingSecret)." -}}

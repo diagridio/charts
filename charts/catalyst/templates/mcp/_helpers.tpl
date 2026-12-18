@@ -90,6 +90,14 @@ pattern values.schema.json uses to require the audience check for it.
 {{- end -}}
 
 {{/*
+"true" when catalyst-mcp reads organization status with its own identity: with
+--edge-auth-obo, the only credential that needs it, and mcp.orgStatus.enabled.
+*/}}
+{{- define "mcp.orgStatus" -}}
+{{- if and .Values.mcp.enabled .Values.mcp.orgStatus.enabled (ne (include "mcp.edgeAuthOBO" .) "") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 Validate mcp values
 */}}
 {{- define "mcp.validateValues" -}}

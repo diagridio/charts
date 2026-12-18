@@ -3,7 +3,7 @@ name: catalyst
 icon: https://storage.googleapis.com/bkt-n-assets-common-us-central1/Diagrid_Logos/Diagrid.png
 description: Helm chart for Diagrid Catalyst
 type: application
-version: '1.139.0'
+version: '1.139.1'
 appVersion: '0.0.1'
 home: https://catalyst.diagrid.io
 dependencies:
@@ -37,6 +37,7 @@ dependencies:
 # dapr-version is written by `make dapr-sync`; a test in
 # services/catalyst/agent/pkg/config holds all three to what the agent deploys.
 annotations:
-  catalyst.diagrid.io/dapr-version: "1.20.0-20261207-catalyst.2"
+  catalyst.diagrid.io/dapr-version: "1.20.0-20261217-catalyst.1"
   catalyst.diagrid.io/jwt-rotation-image: "us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public/k8s-tools:1.0.0"
+  catalyst.diagrid.io/postgresql-chart-version: "15.2.4"
   catalyst.diagrid.io/kafka-image: "us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-hub-proxy/apache/kafka:4.3.2"

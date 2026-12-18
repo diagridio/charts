@@ -59,9 +59,16 @@ metadata:
 spec:
   secretName: {{ include "gateway.tlsSecretName" . }}
   dnsNames:
-    {{- toYaml $tls.dnsNames | nindent 4 }}
+    {{- tpl (toYaml $tls.dnsNames) $ | nindent 4 }}
   duration: {{ $tls.duration }}
   renewBefore: {{ $tls.renewBefore }}
+  # cert-manager's default usages put no extended key usage in the
+  # certificate. macOS and iOS refuse a TLS server certificate without
+  # serverAuth even when they trust its CA, so ask for it explicitly.
+  usages:
+    - server auth
+    - digital signature
+    - key encipherment
   privateKey:
     rotationPolicy: Always
   issuerRef:
