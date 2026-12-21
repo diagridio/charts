@@ -268,6 +268,8 @@ spec:
               value: {{ .Values.gateway.allowLocalDevOrigin | default false | quote }}
             - name: GATEWAY_PLAINTEXT_REDIRECT_ENABLED
               value: {{ .Values.gateway.plaintextRedirect | default false | quote }}
+            - name: GATEWAY_MAX_CONNECTION_DURATION
+              value: {{ .Values.gateway.envoy.maxConnectionDuration | default "0" | quote }}
           {{- if .Values.gateway.clusterLocal.enabled }}
             - name: GATEWAY_CLUSTER_LOCAL_PORT
               value: {{ .Values.gateway.clusterLocal.port | quote }}

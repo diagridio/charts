@@ -81,7 +81,7 @@ Pinning the version narrows the blast radius but does not change the level:
 
 ```bash
 helm upgrade --install catalyst oci://public.ecr.aws/diagrid/stable/catalyst \
-     --version 1.139.1 \
+     --version 1.140.0 \
      -n cra-agent \
      -f catalyst-values.yaml
 ```

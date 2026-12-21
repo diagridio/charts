@@ -409,6 +409,7 @@ global:
       auth_type: connectionString
       # existing_secret_name references a Kubernetes secret with keys host, port,
       # username, password (and optionally proxy_host). Strongly preferred.
+      # A rotated password is picked up when the secret is updated.
       existing_secret_name: ""
       existing_secret_namespace: ""
       # Inline alternative to existing_secret_name (avoid in production):
@@ -906,7 +907,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"sidecar\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the sidecar image version
-      image_tag: "1.139.1"
+      image_tag: "1.140.0"
       # image_digest pins the sidecar to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -1007,7 +1008,7 @@ agent:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       image_name: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-otel-collector\" .Values.global.consolidated_image.enabled }}"
       # image_tag is the otel collector image version
-      image_tag: "1.139.1"
+      image_tag: "1.140.0"
       # image_digest pins the otel collector to an immutable content digest
       # ("sha256:<64 hex>"), which wins over image_tag. Empty = pin by tag.
       # global.consolidated_image.digest, when set, overrides this.
@@ -1218,7 +1219,7 @@ agent:
           registry: us-central1-docker.pkg.dev/prj-common-p-shared-79896/reg-p-common-docker-public
           # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
           name: "{{ ternary .Values.global.consolidated_image.repository \"private-sentry\" .Values.global.consolidated_image.enabled }}"
-          tag: "1.139.1"
+          tag: "1.140.0"
           # digest pins the private sentry to an immutable content digest
           # ("sha256:<64 hex>"), which wins over tag. Empty = pin by tag.
           # global.consolidated_image.digest, when set, overrides this.
@@ -1376,7 +1377,7 @@ agent:
     # Example: "diagrid/cra-agent" or "cra-agent"
     repository: cra-agent
     # tag is the image tag/version to use
-    tag: "1.139.1"
+    tag: "1.140.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -1552,7 +1553,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: identity-injector
       # tag is the image tag/version to use
-      tag: "1.139.1"
+      tag: "1.140.0"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1604,6 +1605,18 @@ gateway:
     # config in memory, so frequent listener updates with a long drain window
     # inflate Envoy's memory footprint.
     drainTimeSeconds: 60
+    # maxConnectionDuration is how long Envoy keeps a client connection, as a
+    # Go duration ("5m"). Then it sends the client an HTTP/2 GOAWAY, and the
+    # client opens a new connection for its next request, which the load
+    # balancer may send to another replica. Requests and streams already open
+    # finish on the old connection; none is cut.
+    #
+    # gRPC clients (Dapr and Temporal SDKs) hold one connection for their
+    # whole life, and a load balancer spreads connections, not requests. With
+    # no bound, a replica added by a scale-out or a restart gets nothing from
+    # the clients already connected, and a few busy clients can keep one
+    # replica at its CPU limit while the others idle. "0" sets no bound.
+    maxConnectionDuration: 5m
     # overloadManager makes Envoy shed load as its heap nears the container's
     # memory limit, instead of being OOM-killed with every connection on it.
     # max_heap_size_bytes is heapPercent of resources.limits.memory (the rest
@@ -1713,7 +1726,7 @@ gateway:
       # When consolidated_image.enabled is true, uses consolidated_image.repository instead.
       repository: catalyst-gateway
       # tag is the image tag/version to use
-      tag: "1.139.1"
+      tag: "1.140.0"
       # digest, if set, wins over tag (see global.consolidated_image.digest above).
       digest: ""
       # pullPolicy is the image pull policy for this specific image.
@@ -1866,7 +1879,7 @@ management:
     # Deprecated: This field supports template evaluation for backwards compatibility.
     repository: "{{ ternary .Values.global.consolidated_image.repository \"catalyst-management\" .Values.global.consolidated_image.enabled }}"
     # tag is the image tag/version to use
-    tag: "1.139.1"
+    tag: "1.140.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.
@@ -2117,7 +2130,7 @@ mcp:
     # OpenAPI spec, so this component never uses global.consolidated_image.
     repository: catalyst-mcp
     # tag is the image tag/version to use
-    tag: "1.139.1"
+    tag: "1.140.0"
     # digest, if set, wins over tag (see global.consolidated_image.digest above).
     digest: ""
     # pullPolicy is the image pull policy for this specific image.

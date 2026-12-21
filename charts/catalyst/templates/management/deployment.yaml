@@ -73,6 +73,13 @@ spec:
                 name: {{ $pgSecret }}
                 key: {{ $pgKeys.connection_string | default "connection_string" }}
                 optional: true
+          # Where the connection string above came from, so Management reads
+          # the password from it again for each new connection and picks up a
+          # rotated one without a restart.
+          - name: SECRETS_POSTGRESQL_EXISTING_SECRET_NAME
+            value: {{ $pgSecret | quote }}
+          - name: SECRETS_POSTGRESQL_EXISTING_SECRET_KEY
+            value: {{ $pgKeys.connection_string | default "connection_string" | quote }}
           - name: SECRETS_POSTGRESQL_KEK_PROVIDER
             valueFrom:
               secretKeyRef:

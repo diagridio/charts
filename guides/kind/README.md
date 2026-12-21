@@ -99,7 +99,7 @@ The chart ships a values file for this guide,
 [`examples/kind.yaml`](../../charts/catalyst/examples/kind.yaml). Pull the chart to get it:
 
 ```bash e2e=pull-chart
-helm pull oci://public.ecr.aws/diagrid/catalyst --version 1.139.1 --untar
+helm pull oci://public.ecr.aws/diagrid/catalyst --version 1.140.0 --untar
 ```
 
 It points Catalyst at the PostgreSQL you installed in step 3 and turns on HTTPS for the
@@ -116,7 +116,7 @@ helm install catalyst oci://public.ecr.aws/diagrid/catalyst \
      --create-namespace \
      -f catalyst/examples/kind.yaml \
      --set join_token="${JOIN_TOKEN}" \
-     --version 1.139.1
+     --version 1.140.0
 ```
 
 Trust the region's CA on your machine, so the CLI and your browser accept the certificate.

@@ -17,8 +17,8 @@ So nothing outside the cluster can reach the region until you change the Service
 
 ## Who has to reach it
 
-- **Your applications**, which call your project endpoints, such as `https://http-<project-id>.<region-domain>`, or the region's hostname in a region served on [one hostname](#one-hostname-for-all-projects).
-- **The Diagrid console and CLI**, on the machine you use them from. The console reads app data from the region directly, through `management.<region-domain>`, or `/diagrid/management` on a region's one hostname. If that machine cannot reach the gateway, for example because the address is internal, use the [Management API Tunnel](../../charts/catalyst/README.md#management-api-tunnel) instead.
+- **Your applications** that run outside the region's cluster, which call your project endpoints, such as `https://http-<project-id>.<region-domain>`, or the region's hostname in a region served on [one hostname](#one-hostname-for-all-projects).
+- **The Diagrid console and CLI**, on the machine you use them from. The console reads app data from the region directly, through `management.<region-domain>`, or `/diagrid/management` on a region's one hostname, and calls your project endpoints for the agent chat and **Test API**. If your users' browsers cannot reach the gateway, for example because the address is internal, use the [Management API Tunnel](../../charts/catalyst/README.md#management-api-tunnel) instead: the console then makes all of these calls through it. The CLI does not use the tunnel.
 - **App IDs outside the region's cluster**, external App IDs and `diagrid dev` app tunnels, which reach the region's Dapr services through the gateway. The region's own sidecars reach those services inside the cluster, by cluster DNS, so they never go through the gateway.
 
 ## Layer 4 only

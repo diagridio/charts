@@ -1,0 +1,45 @@
+suite: Test Gateway Max Connection Duration
+templates:
+  - gateway/deployment.yaml
+  - gateway/configmap.yaml
+tests:
+  # On by default, so long-lived gRPC clients spread across the replicas
+  # rather than stay on the one they first reached.
+  - it: drains client connections after five minutes by default
+    set:
+      join_token: "test-token"
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_MAX_CONNECTION_DURATION
+            value: "5m"
+        template: gateway/deployment.yaml
+
+  - it: passes the duration given
+    set:
+      join_token: "test-token"
+      gateway.envoy.maxConnectionDuration: 90s
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_MAX_CONNECTION_DURATION
+            value: "90s"
+        template: gateway/deployment.yaml
+
+  # A bare 0 is falsy to Helm's default; it still renders as "0", off.
+  - it: turns the bound off with 0
+    set:
+      join_token: "test-token"
+      gateway.envoy.maxConnectionDuration: 0
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: GATEWAY_MAX_CONNECTION_DURATION
+            value: "0"
+        template: gateway/deployment.yaml
